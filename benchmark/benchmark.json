@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "target_sample_count": 20,
+  "categories": {
+    "vietnamese_diacritics": { "min_count": 3, "description": "Bìa tiếng Việt có dấu" },
+    "vietnamese_no_diacritics": { "min_count": 3, "description": "Bìa/OCR tiếng Việt mất dấu" },
+    "english": { "min_count": 3, "description": "Bìa tiếng Anh" },
+    "decorative_text": { "min_count": 3, "description": "Bìa nhiều chữ trang trí" },
+    "ebook_only": { "min_count": 3, "description": "Trường hợp chỉ có nguồn ebook phù hợp" },
+    "sales_only": { "min_count": 3, "description": "Trường hợp chỉ có trang bán sách phù hợp" },
+    "review_only": { "min_count": 2, "description": "Trường hợp chỉ có trang review phù hợp" }
+  },
+  "samples": []
+}

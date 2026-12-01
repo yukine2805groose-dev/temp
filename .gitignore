@@ -1,4 +1,12 @@
 .venv/
+.build-home/
+.cache/
+build/
+dist/
+.build.log
+benchmark/before.csv
+benchmark/after.csv
+benchmark/results.csv
 __pycache__/
 *.py[cod]
 ket_qua.txt

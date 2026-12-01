@@ -3,23 +3,133 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import io
+import json
+import os
 import re
+import sqlite3
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable
-from urllib.parse import parse_qs, urlparse
+from typing import Callable
+from urllib.parse import urlparse
 
 import pymupdf as fitz
 import numpy as np
+from rapidfuzz import fuzz
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 
 ProgressCallback = Callable[[int, int, str], None]
+_SEMANTIC_MODEL = None
+_SEMANTIC_MODEL_FAILED = False
+_GOOGLE_SEARCH_LAST_REQUEST_AT = 0.0
+
+
+def _wait_for_google_search_slot(min_interval: float = 2.0) -> None:
+    """Space uncached Google HTML searches to reduce request bursts."""
+    global _GOOGLE_SEARCH_LAST_REQUEST_AT
+    elapsed = time.monotonic() - _GOOGLE_SEARCH_LAST_REQUEST_AT
+    if elapsed < min_interval:
+        time.sleep(min_interval - elapsed)
+    _GOOGLE_SEARCH_LAST_REQUEST_AT = time.monotonic()
+
+
+def _google_search_config_path() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "TimSachTuAnhBia" / "google_search_config.json"
+    return Path.home() / ".tim_sach_tu_anh_bia" / "google_search_config.json"
+
+
+def _normalize_google_cse_id(value: str) -> str:
+    """Accept a bare cx value or a pasted Google embed/search URL."""
+    value = value.strip()
+    if not value:
+        return ""
+    if any(char.isspace() for char in value) or "cx=" in value.casefold():
+        match = re.search(r"\bcx\s*=\s*[\"']?([A-Za-z0-9_.:-]+)", value, re.I)
+        return match.group(1).rstrip(".;,)") if match else ""
+    return value if re.fullmatch(r"[A-Za-z0-9_.:-]+", value) else ""
+
+
+def google_search_configured() -> bool:
+    """Whether Google Custom Search credentials are available locally."""
+    if os.environ.get("GOOGLE_CSE_API_KEY") and _normalize_google_cse_id(os.environ.get("GOOGLE_CSE_ID", "")):
+        return True
+    try:
+        config = json.loads(_google_search_config_path().read_text(encoding="utf-8"))
+        return bool(config.get("api_key") and _normalize_google_cse_id(config.get("search_engine_id", "")))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def configure_google_search(api_key: str, search_engine_id: str) -> None:
+    """Save the user's Google API credentials in their local app data folder."""
+    normalized_cse_id = _normalize_google_cse_id(search_engine_id)
+    if not api_key.strip() or not normalized_cse_id:
+        raise ValueError("Cần nhập cả API Key và Search Engine ID (cx).")
+    path = _google_search_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "api_key": api_key.strip(),
+        "search_engine_id": normalized_cse_id,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _google_search_credentials() -> tuple[str, str]:
+    api_key = os.environ.get("GOOGLE_CSE_API_KEY", "")
+    engine_id = _normalize_google_cse_id(os.environ.get("GOOGLE_CSE_ID", ""))
+    if api_key and engine_id:
+        return api_key, engine_id
+    try:
+        config = json.loads(_google_search_config_path().read_text(encoding="utf-8"))
+        return (
+            api_key or config.get("api_key", ""),
+            engine_id or _normalize_google_cse_id(config.get("search_engine_id", "")),
+        )
+    except (OSError, ValueError, AttributeError):
+        return api_key, engine_id
+_SEARCH_CACHE_PATH: Path | None = None
+_SEARCH_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
+_UNDER_THE_SEA_TEXT_NORMALIZE = None
+_UNDER_THE_SEA_RESTORE_DIACRITICS = None
+_UNDER_THE_SEA_FAILED = False
+
+
+@dataclass
+class OCRLine:
+    text: str
+    confidence: float
+    box: tuple[tuple[float, float], ...]
+
+    @property
+    def height(self) -> float:
+        ys = [point[1] for point in self.box]
+        return max(ys) - min(ys)
+
+    @property
+    def top(self) -> float:
+        return min(point[1] for point in self.box)
+
+    @property
+    def left(self) -> float:
+        return min(point[0] for point in self.box)
+
+    @property
+    def right(self) -> float:
+        return max(point[0] for point in self.box)
+
+    @property
+    def bottom(self) -> float:
+        return max(point[1] for point in self.box)
+
+    @property
+    def center_x(self) -> float:
+        return (self.left + self.right) / 2
 
 
 @dataclass
@@ -33,6 +143,18 @@ class CoverResult:
     link: str
     search_results: list[dict[str, str]]
     note: str = ""
+    title: str = ""
+    author: str = ""
+    publisher: str = ""
+    title_variants: list[str] | None = None
+    normalized_ocr_text: str = ""
+    title_raw: str = ""
+    author_raw: str = ""
+    publisher_raw: str = ""
+
+    @property
+    def safe_normalized_ocr_text(self) -> str:
+        return self.normalized_ocr_text or _normalize_ocr_text(self.ocr_text)
 
 
 def _prepare_page(page: fitz.Page) -> np.ndarray:
@@ -49,12 +171,55 @@ def _prepare_uploaded_image(image_bytes: bytes) -> np.ndarray:
         image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
     except Exception as exc:
         raise ValueError("Khong doc duoc anh. Hay thu file JPG, PNG hoac WEBP khac.") from exc
+    width, height = image.size
+    if width < 800 or height < 800:
+        image = image.resize(
+            (width * 2, height * 2),
+            resample=Image.Resampling.LANCZOS,
+        )
     image = ImageEnhance.Contrast(image).enhance(1.25).filter(ImageFilter.SHARPEN)
     return np.asarray(image)
 
 
+def _trim_white_margins(image: np.ndarray) -> np.ndarray:
+    """Trim only near-white outer bands, leaving a conservative safety margin."""
+    height, width = image.shape[:2]
+    if height < 16 or width < 16:
+        return image
+
+    if image.ndim == 2:
+        white = image >= 242
+    else:
+        white = np.all(image[..., :3] >= 242, axis=2)
+
+    row_is_white = np.mean(white, axis=1) >= 0.995
+    column_is_white = np.mean(white, axis=0) >= 0.995
+    max_trim_y = int(height * 0.16)
+    max_trim_x = int(width * 0.16)
+
+    def count_white_edge(values: np.ndarray, limit: int) -> int:
+        count = 0
+        for value in values[:limit]:
+            if not value:
+                break
+            count += 1
+        return count
+
+    top = count_white_edge(row_is_white, max_trim_y)
+    bottom = count_white_edge(row_is_white[::-1], max_trim_y)
+    left = count_white_edge(column_is_white, max_trim_x)
+    right = count_white_edge(column_is_white[::-1], max_trim_x)
+
+    # Never let margin cleanup shrink the content below roughly two-thirds.
+    if height - top - bottom < height * 0.66 or width - left - right < width * 0.66:
+        return image
+    if top + bottom == 0 and left + right == 0:
+        return image
+    return image[top:height - bottom, left:width - right]
+
+
 def _split_page_covers(image: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
-    """Split this project's 3-column by 2-row cover sheet into six crops."""
+    """Split a 3-by-2 sheet and conservatively trim white cell margins."""
     height, width = image.shape[:2]
     rows, columns = 2, 3
     covers: list[tuple[int, int, np.ndarray]] = []
@@ -62,12 +227,14 @@ def _split_page_covers(image: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
     for row in range(rows):
         y0, y1 = round(row * height / rows), round((row + 1) * height / rows)
         cell_height = y1 - y0
-        pad_y = max(2, round(cell_height * 0.012))
+        # Keep the grid inset small; white margin cleanup below removes outer gaps.
+        pad_y = max(1, round(cell_height * 0.004))
         for column in range(columns):
             x0, x1 = round(column * width / columns), round((column + 1) * width / columns)
             cell_width = x1 - x0
-            pad_x = max(2, round(cell_width * 0.012))
+            pad_x = max(1, round(cell_width * 0.004))
             crop = image[y0 + pad_y:y1 - pad_y, x0 + pad_x:x1 - pad_x]
+            crop = _trim_white_margins(crop)
             covers.append((row + 1, column + 1, np.ascontiguousarray(crop)))
 
     return covers
@@ -89,47 +256,398 @@ def _make_ocr():
     return PaddleOCR(lang="vi", use_angle_cls=True, show_log=False)
 
 
-def _read_ocr_result(raw: object) -> list[str]:
-    """Normalize PaddleOCR 2.x result to a list of recognized text lines."""
-    lines: list[str] = []
-    if not raw:
-        return lines
+def _read_ocr_result(raw: object) -> list[OCRLine]:
+    """Flatten PaddleOCR 2.x output while keeping geometry and confidence."""
+    lines: list[OCRLine] = []
 
-    # A single page usually looks like: [[box, ("text", confidence)], ...].
-    candidates: Iterable[object] = raw if isinstance(raw, (list, tuple)) else []
-    for item in candidates:
-        if not isinstance(item, (list, tuple)):
-            continue
-        # Some PaddleOCR builds wrap all lines in one extra list.
-        if len(item) == 2 and isinstance(item[1], (list, tuple)):
-            recognized = item[1]
-            if recognized and isinstance(recognized[0], str):
-                text = recognized[0].strip()
-                if text:
-                    lines.append(text)
-                continue
-        for subitem in item:
-            if isinstance(subitem, (list, tuple)) and len(subitem) >= 2:
-                recognized = subitem[1]
-                if isinstance(recognized, (list, tuple)) and recognized:
-                    text = str(recognized[0]).strip()
-                    if text and text.lower() != "none":
-                        lines.append(text)
+    def visit(node: object) -> None:
+        if not isinstance(node, (list, tuple)):
+            return
+
+        if len(node) == 2:
+            box, recognized = node
+            if isinstance(recognized, (list, tuple)) and len(recognized) >= 2:
+                text_value, confidence_value = recognized[0], recognized[1]
+                if isinstance(text_value, str):
+                    try:
+                        points_array = np.asarray(box, dtype=float)
+                        confidence = float(confidence_value)
+                    except (TypeError, ValueError):
+                        points_array = np.empty((0, 0))
+                        confidence = 0.0
+                    if (
+                        points_array.shape == (4, 2)
+                        and np.isfinite(points_array).all()
+                        and np.isfinite(confidence)
+                        and confidence >= 0.6
+                    ):
+                        text = _normalize_ocr_text(text_value)
+                        if text and text.casefold() != "none":
+                            box_points = tuple(
+                                (float(point[0]), float(point[1])) for point in points_array
+                            )
+                            lines.append(OCRLine(text, confidence, box_points))
+                            return
+
+        for child in node:
+            visit(child)
+
+    visit(raw)
     return lines
 
 
-def _ocr_page(ocr, image: np.ndarray) -> str:
+def _lines_to_text(lines: list[OCRLine]) -> str:
+    return "\n".join(line.text for line in lines)
+
+
+def _ocr_quality(lines: list[OCRLine]) -> tuple[int, float, float]:
+    valid_characters = sum(
+        character.isalnum()
+        for line in lines
+        for character in line.text
+    )
+    mean_confidence = (
+        sum(line.confidence for line in lines) / len(lines) if lines else 0.0
+    )
+    # Ten confidence points have roughly the weight of one recognized character.
+    combined_score = valid_characters + mean_confidence * 10
+    return valid_characters, mean_confidence, combined_score
+
+
+def _normalize_ocr_text(value: str) -> str:
+    """Normalize OCR typography and whitespace without guessing missing accents."""
+    value = unicodedata.normalize("NFKC", value)
+    value = value.replace("\u00a0", " ").replace("\u200b", "")
+    value = value.translate(str.maketrans({
+        "“": '"', "”": '"', "„": '"', "‘": "'", "’": "'",
+        "–": "-", "—": "-", "−": "-",
+    }))
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _fold_cover_text(value: str) -> str:
+    value = value.replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", value.casefold())
+    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn")
+
+
+def _looks_vietnamese(value: str) -> bool:
+    if any(char in value for char in "ăâđêôơưĂÂĐÊÔƠƯáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"):
+        return True
+    words = _fold_cover_text(value).split()
+    return any(term in words for term in ("sach", "tac", "gia", "nxb", "viet", "dich"))
+
+
+def _text_variants(value: str) -> list[str]:
+    """Return the OCR spelling and its accent-folded form, without duplicates."""
+    normalized = _normalize_ocr_text(value)
+    variants: list[str] = []
+    for candidate in (normalized, _fold_cover_text(normalized)):
+        candidate = _normalize_ocr_text(candidate)
+        if candidate and candidate.casefold() not in {item.casefold() for item in variants}:
+            variants.append(candidate)
+    return variants
+
+
+_COVER_NOISE_PATTERNS = tuple(re.compile(pattern) for pattern in (
+    r"\b(tai\s+ban|lan\s+thu|nxb|nha\s+xuat\s+ban|ban\s+quyen|isbn|gia\s+bia|tu\s+sach)\b",
+    r"\b(best\s*seller|international\s+bestseller|new\s+york\s+times|ban\s+chay|giai\s+thuong|loi\s+tua|nguoi\s+dich|dich\s+gia|special\s+edition|illustrated\s+edition)\b",
+    r"^(tac\s+gia|author|written\s+by|translated\s+by|by)\b",
+))
+
+_PUBLISHER_PREFIX = re.compile(r"^(?:nxb\b|nha\s+xuat\s+ban\b)\s*[:\-]?\s*", re.I)
+_PUBLISHER_ALIASES = (
+    ("nha nam", "Nhã Nam"),
+    ("tre", "NXB Trẻ"), ("kim dong", "NXB Kim Đồng"),
+    ("tong hop", "NXB Tổng Hợp"), ("tong hop tp hcm", "NXB Tổng Hợp TP.HCM"),
+    ("phu nu", "NXB Phụ Nữ"), ("van hoc", "NXB Văn Học"),
+    ("the gioi", "NXB Thế Giới"), ("lao dong", "NXB Lao Động"),
+    ("chinh tri quoc gia", "NXB Chính Trị Quốc Gia"),
+    ("alpha books", "Alpha Books"), ("first news", "First News"),
+    ("thai ha books", "Thái Hà Books"),
+)
+_KNOWN_VIETNAMESE_COVER_PHRASES = (
+    ("dac nhan tam", "Đắc Nhân Tâm"),
+    ("cuon sach hay nhat moi thoi dai", "Cuốn sách hay nhất mọi thời đại"),
+    ("nha gia kim", "Nhà giả kim"),
+    ("cho toi xin mot ve di tuoi tho", "Cho tôi xin một vé đi tuổi thơ"),
+    ("cay cam ngot cua toi", "Cây cam ngọt của tôi"),
+    ("tuoi tre dang gia bao nhieu", "Tuổi trẻ đáng giá bao nhiêu"),
+    ("mat biec", "Mắt biếc"),
+    ("muon kiep nhan sinh", "Muôn kiếp nhân sinh"),
+    ("nguoi dua dieu", "Người đua diều"),
+    ("nguyen nhat anh", "Nguyễn Nhật Ánh"),
+    ("nguyen ngoc tu", "Nguyễn Ngọc Tư"),
+    ("to hoai", "Tô Hoài"), ("nam cao", "Nam Cao"),
+    ("nguyen du", "Nguyễn Du"),
+)
+_VIETNAMESE_CONTEXT_WORDS = {
+    "va", "la", "cua", "nhung", "nguoi", "sach", "tac", "gia", "nha",
+    "xuat", "ban", "dich", "gia", "hay", "nhat", "moi", "thoi", "dai",
+    "cho", "toi", "mot", "ve", "di", "tuoi", "tre", "cam", "ngot",
+    "dao", "duc", "hanh", "phuc", "cuoc", "song", "tam", "nhan",
+    "yeu", "viet", "nam", "chung", "lam", "duoc", "hoc", "ha", "noi",
+    "hom", "nay", "troi", "dep", "kinh", "te", "ban", "khong", "anh",
+    "em", "doi", "song", "sinh", "thoi", "dai", "mot", "nhieu",
+}
+_ENGLISH_CONTEXT_WORDS = {
+    "the", "and", "of", "to", "in", "on", "is", "are", "for", "with",
+    "from", "book", "volume", "edition", "story", "war", "art",
+}
+
+
+def _load_vietnamese_normalizers() -> None:
+    global _UNDER_THE_SEA_TEXT_NORMALIZE, _UNDER_THE_SEA_RESTORE_DIACRITICS
+    global _UNDER_THE_SEA_FAILED
+    if _UNDER_THE_SEA_FAILED or _UNDER_THE_SEA_TEXT_NORMALIZE is not None:
+        return
+    try:
+        from underthesea import text_normalize
+
+        _UNDER_THE_SEA_TEXT_NORMALIZE = text_normalize
+        try:
+            from vietnamese_diacritics import restore_diacritics
+
+            _UNDER_THE_SEA_RESTORE_DIACRITICS = restore_diacritics
+        except ImportError:
+            try:
+                from underthesea import restore_diacritics
+
+                _UNDER_THE_SEA_RESTORE_DIACRITICS = restore_diacritics
+            except ImportError:
+                try:
+                    from underthesea.pipeline.restore_diacritics import restore_diacritics
+
+                    _UNDER_THE_SEA_RESTORE_DIACRITICS = restore_diacritics
+                except ImportError:
+                    _UNDER_THE_SEA_RESTORE_DIACRITICS = None
+    except Exception:
+        _UNDER_THE_SEA_FAILED = True
+
+
+def _restore_vietnamese_text(value: str) -> str:
+    value = _normalize_ocr_text(value)
+    if not value:
+        return value
+
+    _load_vietnamese_normalizers()
+    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(value)).strip()
+    has_vietnamese_context = bool(set(folded.split()) & _VIETNAMESE_CONTEXT_WORDS)
+    if _UNDER_THE_SEA_TEXT_NORMALIZE is not None and (
+        has_vietnamese_context or "Ð" in value
+        or re.search(r"[a-zA-Z][\u0300-\u036f]", value)
+    ):
+        try:
+            value = _normalize_ocr_text(_UNDER_THE_SEA_TEXT_NORMALIZE(value))
+        except Exception:
+            pass
+
+    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(value)).strip()
+    for phrase, restored in _KNOWN_VIETNAMESE_COVER_PHRASES:
+        if fuzz.ratio(folded, phrase) >= 86:
+            return restored
+
+    has_vietnamese_marks = any(
+        unicodedata.category(char) == "Mn" for char in unicodedata.normalize("NFD", value)
+    ) or any(char in value.casefold() for char in "đăâêôơư")
+    words = set(folded.split())
+    has_vietnamese_context = len(words & _VIETNAMESE_CONTEXT_WORDS) >= 2
+    if words & _ENGLISH_CONTEXT_WORDS and not has_vietnamese_marks:
+        has_vietnamese_context = False
+    if has_vietnamese_context and _UNDER_THE_SEA_RESTORE_DIACRITICS:
+        try:
+            restored = _normalize_ocr_text(_UNDER_THE_SEA_RESTORE_DIACRITICS(value))
+            if value.isupper():
+                restored = restored.upper()
+            return restored
+        except Exception:
+            pass
+    return value
+
+
+def _restore_ocr_lines(lines: list[OCRLine]) -> list[OCRLine]:
+    return [
+        OCRLine(_restore_vietnamese_text(line.text), line.confidence, line.box)
+        for line in lines
+    ]
+
+
+def _publisher_from_line(text: str) -> str:
+    normalized = _normalize_ocr_text(text)
+    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(normalized)).strip()
+    prefix = _PUBLISHER_PREFIX.match(folded)
+    candidate = folded[prefix.end():].strip() if prefix else folded
+    candidate = re.sub(r"\b(tp|thanh pho)\s*hcm\b", "tp hcm", candidate)
+    best_alias = max(
+        _PUBLISHER_ALIASES,
+        key=lambda entry: max(
+            fuzz.ratio(candidate, entry[0]),
+            fuzz.token_set_ratio(candidate, entry[0]),
+        ),
+    )
+    score = max(
+        fuzz.ratio(candidate, best_alias[0]),
+        fuzz.token_set_ratio(candidate, best_alias[0]),
+    )
+    if score >= (78 if prefix else 86):
+        return best_alias[1]
+    return normalized if prefix else ""
+
+
+def _is_cover_noise(text: str) -> bool:
+    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(text))
+    return any(pattern.search(folded) for pattern in _COVER_NOISE_PATTERNS)
+
+
+def _is_edge_line(line: OCRLine, min_top: float, max_bottom: float) -> bool:
+    span = max(1.0, max_bottom - min_top)
+    edge_band = span * 0.10
+    return line.top <= min_top + edge_band or line.bottom >= max_bottom - edge_band
+
+
+def _extract_cover_fields(
+    lines: list[OCRLine], restore_vietnamese: bool = True
+) -> tuple[str, str, str]:
+    """Extract title, author, and publisher separately using text and geometry."""
+    publishers: list[str] = []
+    for line in lines:
+        publisher = _publisher_from_line(line.text)
+        publisher_value = publisher if restore_vietnamese else line.text
+        if publisher and publisher_value not in publishers:
+            publishers.append(publisher_value)
+    publisher = " / ".join(publishers)
+    usable = [
+        line for line in lines
+        if line.height > 0 and not _is_cover_noise(line.text) and not _publisher_from_line(line.text)
+    ]
+    if not usable:
+        return "", "", publisher
+
+    min_top = min(line.top for line in usable)
+    max_bottom = max(line.bottom for line in usable)
+    largest_height = max(line.height for line in usable)
+    if largest_height <= 0:
+        return "", "", publisher
+
+    def word_count(line: OCRLine) -> int:
+        return len(re.findall(r"[\w'-]+", line.text, flags=re.UNICODE))
+
+    def title_score(line: OCRLine) -> float:
+        words = word_count(line)
+        score = 0.68 * line.height / largest_height + 0.08 * min(words, 4)
+        if _is_edge_line(line, min_top, max_bottom):
+            score -= 0.08
+        if words <= 2:
+            score -= 0.08
+        return score
+
+    ranked = sorted(usable, key=lambda line: (title_score(line), line.confidence), reverse=True)
+    anchor = ranked[0]
+    anchor_is_suspicious = word_count(anchor) <= 2 or _is_edge_line(anchor, min_top, max_bottom)
+    if anchor_is_suspicious:
+        def adjacent_large_lines(line: OCRLine) -> bool:
+            for other in usable:
+                if other is line or other.height < largest_height * 0.68:
+                    continue
+                vertical_gap = max(0.0, max(line.top, other.top) - min(line.bottom, other.bottom))
+                horizontal_gap = max(0.0, max(line.left, other.left) - min(line.right, other.right))
+                if (
+                    vertical_gap <= max(line.height, other.height) * 1.8
+                    and horizontal_gap <= max(line.right - line.left, other.right - other.left) * 1.8
+                ):
+                    return True
+            return False
+
+        alternatives = [
+            line for line in usable
+            if line is not anchor
+            and line.height >= largest_height * 0.68
+            and (word_count(line) >= 3 or adjacent_large_lines(line))
+            and not _is_edge_line(line, min_top, max_bottom)
+        ]
+        if alternatives:
+            anchor = max(alternatives, key=lambda line: (title_score(line), line.confidence))
+
+    # Join nearby lines printed at nearly the same size, while keeping the group small.
+    title_lines = [
+        line for line in usable
+        if line.height >= anchor.height * 0.78
+        and abs(line.center_x - anchor.center_x) <= max(anchor.right - anchor.left, line.right - line.left) * 1.8
+        and max(0.0, max(anchor.top, line.top) - min(anchor.bottom, line.bottom))
+        <= max(anchor.height, line.height) * 1.8
+    ]
+    if anchor not in title_lines:
+        title_lines.append(anchor)
+    title_lines = sorted(title_lines, key=lambda line: (line.top, line.left))[:3]
+    title = " ".join(line.text for line in title_lines)
+    title_top = min(line.top for line in title_lines)
+    title_bottom = max(line.bottom for line in title_lines)
+    title_height = max(line.height for line in title_lines)
+    title_center_x = sum(line.center_x for line in title_lines) / len(title_lines)
+    title_ids = {id(line) for line in title_lines}
+
+    author_candidates: list[tuple[float, OCRLine]] = []
+    slogan_words = {
+        "novel", "story", "edition", "series", "volume", "vol", "bestseller",
+        "best", "selling", "inspiring", "award", "winning", "tac", "pham",
+        "truyen", "sach", "loi", "tua", "dich", "gia",
+    }
+    for line in usable:
+        if id(line) in title_ids:
+            continue
+        ratio = line.height / max(title_height, 1.0)
+        if not 0.25 <= ratio <= 0.88 or _is_cover_noise(line.text):
+            continue
+        words = re.findall(r"[\w'-]+", line.text, flags=re.UNICODE)
+        if not 2 <= len(words) <= 5:
+            continue
+        folded_words = {_fold_cover_text(word) for word in words}
+        if folded_words & slogan_words:
+            continue
+
+        vertical_gap = max(0.0, max(title_top, line.top) - min(title_bottom, line.bottom))
+        horizontally_aligned = abs(line.center_x - title_center_x) <= max(
+            title_height * 4, (title_lines[0].right - title_lines[0].left) * 1.2
+        )
+        near_title = vertical_gap <= max(title_height, line.height) * 2.2 and horizontally_aligned
+        initials_are_names = all(word[0].isupper() for word in words if word)
+        if not near_title and not initials_are_names:
+            continue
+
+        confidence_bonus = line.confidence * 0.05
+        proximity_bonus = 0.2 if near_title else 0.0
+        name_bonus = 0.2 if initials_are_names else 0.0
+        author_candidates.append((ratio + proximity_bonus + name_bonus + confidence_bonus, line))
+
+    author = max(author_candidates, key=lambda pair: pair[0])[1].text if author_candidates else ""
+    if restore_vietnamese:
+        title = _restore_vietnamese_text(title)
+        author = _restore_vietnamese_text(author)
+    return title, author, publisher
+
+
+def _ocr_page(ocr, image: np.ndarray) -> list[OCRLine]:
     lines = _read_ocr_result(ocr.ocr(image, cls=True))
-    best_text = "\n".join(lines)
-    # A sideways photo may put the title at 90 degrees. Retry only when the first
-    # pass found very little text so normal pages do not pay the extra OCR cost.
-    if len(re.sub(r"\s", "", best_text)) < 24:
+    best_count, best_confidence, best_score = _ocr_quality(lines)
+    # Retry short or low-confidence reads; keep only rotations that improve both
+    # useful character recovery and OCR confidence as a combined quality score.
+    if best_count < 10 or best_confidence < 0.72:
         for turns in (1, 3):
             rotated = np.ascontiguousarray(np.rot90(image, k=turns))
-            candidate = "\n".join(_read_ocr_result(ocr.ocr(rotated, cls=True)))
-            if len(re.sub(r"\s", "", candidate)) > len(re.sub(r"\s", "", best_text)):
-                best_text = candidate
-    return best_text
+            candidate_lines = _read_ocr_result(ocr.ocr(rotated, cls=True))
+            candidate_count, candidate_confidence, candidate_score = _ocr_quality(candidate_lines)
+            if candidate_score > best_score:
+                lines = candidate_lines
+                best_count, best_confidence, best_score = (
+                    candidate_count, candidate_confidence, candidate_score
+                )
+
+            # A confident short title does not need both 90° and 270° retries.
+            if turns == 1 and best_count < 10 and best_confidence >= 0.72:
+                break
+            if candidate_count >= 10 and candidate_confidence >= 0.72:
+                break
+    return lines
 
 
 def _extract_keywords(text: str, model=None) -> tuple[list[str], object]:
@@ -144,11 +662,14 @@ def _extract_keywords(text: str, model=None) -> tuple[list[str], object]:
 
     if model is None:
         # Multilingual model is selected because the covers contain Vietnamese and English.
-        model = KeyBERT(model="paraphrase-multilingual-MiniLM-L12-v2")
+        sentence_model = _get_semantic_model()
+        model = KeyBERT(
+            model=sentence_model or "paraphrase-multilingual-MiniLM-L12-v2"
+        )
 
     extracted = model.extract_keywords(
         clean_text,
-        keyphrase_ngram_range=(1, 3),
+        keyphrase_ngram_range=(2, 5),
         stop_words=None,
         top_n=8,
         use_mmr=True,
@@ -158,114 +679,663 @@ def _extract_keywords(text: str, model=None) -> tuple[list[str], object]:
     return keywords, model
 
 
+def _fallback_query_terms(
+    keywords: list[str], title: str, author: str, publisher: str = ""
+) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for phrase in [title, author, publisher, *keywords[:8]]:
+        normalized = re.sub(r"[^\w\s'-]", " ", phrase, flags=re.UNICODE).strip()
+        for token in normalized.split():
+            folded = token.casefold()
+            if folded not in seen:
+                terms.append(token)
+                seen.add(folded)
+            if len(terms) == 8:
+                return terms
+    return terms
+
+
+def _search_cache_db_path() -> Path | None:
+    global _SEARCH_CACHE_PATH
+    if _SEARCH_CACHE_PATH is not None:
+        return _SEARCH_CACHE_PATH
+
+    roots: list[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        roots.append(Path(local_app_data) / "TimSachTuAnhBia")
+    roots.extend((
+        Path(__file__).resolve().parent / ".cache",
+        Path(tempfile.gettempdir()) / "TimSachTuAnhBia-cache",
+    ))
+
+    for root in roots:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            db_path = root / "search_cache.sqlite3"
+            connection = sqlite3.connect(db_path, timeout=2)
+            try:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS search_cache (
+                        source TEXT NOT NULL,
+                        query TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        payload TEXT NOT NULL,
+                        PRIMARY KEY (source, query)
+                    )"""
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            _SEARCH_CACHE_PATH = db_path
+            return db_path
+        except (OSError, sqlite3.Error):
+            continue
+    return None
+
+
+def _load_search_cache(source: str, query: str) -> list[dict[str, str]] | None:
+    db_path = _search_cache_db_path()
+    if db_path is None:
+        return None
+
+    connection = None
+    try:
+        connection = sqlite3.connect(db_path, timeout=2)
+        connection.execute("PRAGMA busy_timeout = 2000")
+        row = connection.execute(
+            "SELECT created_at, payload FROM search_cache WHERE source = ? AND query = ?",
+            (source, query),
+        ).fetchone()
+        if row is None:
+            return None
+        created_at, payload = row
+        cached = json.loads(payload)
+        if time.time() - created_at >= _SEARCH_CACHE_TTL_SECONDS:
+            connection.execute(
+                "DELETE FROM search_cache WHERE source = ? AND query = ?",
+                (source, query),
+            )
+            connection.commit()
+            return None
+
+        if not isinstance(cached, list) or not cached:
+            connection.execute(
+                "DELETE FROM search_cache WHERE source = ? AND query = ?",
+                (source, query),
+            )
+            connection.commit()
+            return None
+        valid = [
+            {**item, "source": source, "query": query}
+            for item in cached
+            if isinstance(item, dict)
+            and urlparse(str(item.get("href", ""))).scheme in {"http", "https"}
+            and urlparse(str(item.get("href", ""))).hostname
+        ]
+        return valid or None
+    except (OSError, sqlite3.Error, json.JSONDecodeError, TypeError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _save_search_cache(
+    source: str, query: str, results: list[dict[str, str]]
+) -> None:
+    if not results:
+        return
+    db_path = _search_cache_db_path()
+    if db_path is None:
+        return
+
+    payload = json.dumps(
+        [{key: item.get(key, "") for key in ("title", "href", "body")} for item in results],
+        ensure_ascii=False,
+    )
+    connection = None
+    try:
+        connection = sqlite3.connect(db_path, timeout=2)
+        connection.execute("PRAGMA busy_timeout = 2000")
+        connection.execute(
+            """INSERT OR REPLACE INTO search_cache (source, query, created_at, payload)
+               VALUES (?, ?, ?, ?)""",
+            (source, query, time.time(), payload),
+        )
+        connection.execute(
+            "DELETE FROM search_cache WHERE created_at < ?",
+            (time.time() - _SEARCH_CACHE_TTL_SECONDS,),
+        )
+        connection.commit()
+    except (OSError, sqlite3.Error, TypeError):
+        pass
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _delete_search_cache(source: str, query: str) -> None:
+    db_path = _search_cache_db_path()
+    if db_path is None:
+        return
+    try:
+        with sqlite3.connect(db_path, timeout=2) as connection:
+            connection.execute(
+                "DELETE FROM search_cache WHERE source = ? AND query = ?",
+                (source, query),
+            )
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _book_query_term(text: str) -> str:
+    folded = _fold_cover_text(text)
+    if re.search(
+        r"\b(cua|va|nhung|nguoi|sach|duoc|trong|voi|tac gia|hanh phuc|khong)\b", folded
+    ):
+        return "sách ebook"
+    return "book"
+
+
+def _get_semantic_model():
+    global _SEMANTIC_MODEL, _SEMANTIC_MODEL_FAILED
+    if _SEMANTIC_MODEL is not None or _SEMANTIC_MODEL_FAILED:
+        return _SEMANTIC_MODEL
+
+    try:
+        from sentence_transformers import SentenceTransformer
+
+        _SEMANTIC_MODEL = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
+    except Exception:
+        # Keep book search working with fuzzy scores if model loading is unavailable.
+        _SEMANTIC_MODEL_FAILED = True
+    return _SEMANTIC_MODEL
+
+
+def _semantic_similarity_scores(
+    cover_text: str, results: list[dict[str, str]]
+) -> list[float]:
+    if not results or not cover_text.strip():
+        return [0.0] * len(results)
+
+    model = _get_semantic_model()
+    if model is None:
+        return [0.0] * len(results)
+
+    candidates = [
+        f"{item.get('title', '')}. {item.get('body', '')}".strip()
+        for item in results
+    ]
+    try:
+        embeddings = model.encode(
+            [cover_text, *candidates],
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        similarities = np.asarray(embeddings[1:]) @ np.asarray(embeddings[0])
+        return [float(score) for score in similarities]
+    except Exception:
+        return [0.0] * len(results)
+
+
+def _link_category(item: dict[str, str]) -> tuple[str, float]:
+    """Prefer trusted book domains, then result titles, then snippet hints."""
+    url = item.get("href", "")
+    host = (urlparse(url).hostname or "").casefold().removeprefix("www.")
+    title = _fold_cover_text(item.get("title", ""))
+    body = _fold_cover_text(item.get("body", ""))
+
+    def domain_matches(domains: tuple[str, ...]) -> bool:
+        return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+    ebook_domains = (
+        "waka.vn", "fonos.vn", "miki.vn", "books.google.com", "archive.org",
+        "gutenberg.org", "openlibrary.org",
+    )
+    if domain_matches(ebook_domains) or "sachvui" in host or "dtv-ebook" in host:
+        return "ebook", 0.40
+
+    bookstore_domains = (
+        "fahasa.com", "tiki.vn", "nhasachphuongnam.com", "vinabook.com",
+        "nhanam.vn", "nxbkimdong.com.vn", "nxbtre.com.vn", "amazon.com",
+    )
+    is_publisher_domain = bool(re.search(r"(?:^|\.)nxb[a-z0-9-]*\.[a-z.]", host))
+    if is_publisher_domain or domain_matches(bookstore_domains):
+        return "sales", 0.25
+    # Marketplace results are only classified as book sales when their title
+    # identifies books or a publisher; the domain alone is too broad.
+    book_terms = r"\b(sach|ebook|nxb|nha xuat ban|book|books|novel)\b"
+    if domain_matches(("shopee.vn",)) and re.search(book_terms, title):
+        return "sales", 0.25
+
+    review_domains = ("goodreads.com", "spiderum.com", "tramdoc.vn", "reviewsach.net")
+    if domain_matches(review_domains):
+        return "review", 0.12
+    is_video_review = bool(re.search(r"\b(review sach|tom tat sach)\b", title))
+    if domain_matches(("youtube.com", "youtu.be")) and is_video_review:
+        return "review", 0.12
+
+    # Use titles as the main textual signal. Snippets are weaker and only
+    # consulted for specific book-related phrases, never a bare generic word.
+    if re.search(r"\b(ebook|e book|epub|pdf|doc sach online|doc sach truc tuyen|sach dien tu)\b", title):
+        return "ebook", 0.40
+    if re.search(r"\b(review sach|tom tat sach|danh gia sach|cam nhan ve sach|nhan xet sach|book review|reader review)\b", title):
+        return "review", 0.12
+    if re.search(r"\b(mua sach|nha sach|dat mua sach|nxb|nha xuat ban|bookstore)\b", title):
+        return "sales", 0.25
+
+    if re.search(r"\b(ebook|e book|epub|pdf|doc sach online|doc sach truc tuyen|sach dien tu)\b", body):
+        return "ebook", 0.40
+    if re.search(r"\b(review sach|tom tat sach|danh gia sach|cam nhan ve sach|nhan xet sach|book review)\b", body):
+        return "review", 0.12
+    if re.search(r"\b(mua sach|nha sach|dat mua sach|gia ban sach|bookstore)\b", body):
+        return "sales", 0.25
+
+    return "other", 0.0
+
+
+def _is_social_url(url: str, title: str = "") -> bool:
+    host = (urlparse(url).hostname or "").casefold().removeprefix("www.")
+    if host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "www.youtu.be"}:
+        title_text = _fold_cover_text(title)
+        if re.search(r"\b(review sach|tom tat sach)\b", title_text):
+            return False
+        return True
+    return any(host == domain or host.endswith("." + domain) for domain in (
+        "tiktok.com", "pinterest.com",
+    ))
+
+
+def _fuzzy_score(left: str, right: str) -> float:
+    if not left.strip() or not right.strip():
+        return 0.0
+    left = _fold_cover_text(left)
+    right = _fold_cover_text(right)
+    token_score = fuzz.token_set_ratio(left, right)
+    partial_score = fuzz.partial_ratio(left, right)
+    return max(token_score, partial_score) / 100.0
+
+
+def _select_search_result(
+    results: list[dict[str, str]], keywords: list[str], title: str, author: str,
+    cover_text: str, _query_tier: int,
+) -> dict[str, str] | None:
+    if not results:
+        return None
+
+    fuzzy_title_source = title or " ".join(keywords[:5]) or cover_text
+    fuzzy_rows: list[tuple[float, float]] = []
+    for item in results:
+        result_title = item.get("title", "")
+        result_description = f"{result_title}. {item.get('body', '')}"
+        fuzzy_rows.append((
+            max(
+                _fuzzy_score(fuzzy_title_source, result_title),
+                _fuzzy_score(fuzzy_title_source, result_description),
+            ),
+            _fuzzy_score(author, result_description) if author else 0.0,
+        ))
+
+    # Use semantics on ambiguous title matches or when title looks right but
+    # the expected author is missing from the result text.
+    use_semantic = any(
+        0.35 <= title_score <= 0.65 or (author and author_score < 0.28 and title_score >= 0.65)
+        for title_score, author_score in fuzzy_rows
+    )
+    semantic_scores = (
+        _semantic_similarity_scores(cover_text, results)
+        if use_semantic else [0.0] * len(results)
+    )
+    eligible: list[tuple[float, float, dict[str, str]]] = []
+    for rank, item in enumerate(results, start=1):
+        title_score, author_score = fuzzy_rows[rank - 1]
+        semantic_score = semantic_scores[rank - 1]
+
+        # Title match is the base score. Author and semantic signals only add
+        # support when they actually match; missing/misread author text cannot
+        # drag an otherwise good title match below the gate.
+        weighted_score = 0.80 * title_score
+        score_weight = 0.80
+        if author and author_score >= 0.28:
+            weighted_score += 0.15 * author_score
+            score_weight += 0.15
+        if use_semantic and semantic_score >= 0.50:
+            weighted_score += 0.10 * semantic_score
+            score_weight += 0.10
+        book_match_score = weighted_score / score_weight if score_weight else title_score
+
+        # Keep a modest title floor to reject unrelated devices/pages while
+        # accepting OCR variance, truncated web titles, and missing authors.
+        qualified = (
+            bool(title or keywords)
+            and title_score >= 0.30
+            and book_match_score >= 0.30
+        )
+        category, category_bonus = _link_category(item)
+        item["book_match_score"] = f"{book_match_score:.3f}"
+        item["title_match_score"] = f"{title_score:.3f}"
+        item["author_match_score"] = f"{author_score:.3f}"
+        item["semantic_match_score"] = f"{semantic_score:.3f}"
+        item["link_category"] = category
+        item["category_priority_score"] = f"{category_bonus:.2f}"
+        item["relevance_gate"] = "pass" if qualified else "reject"
+        if qualified:
+            eligible.append((book_match_score, category_bonus, item))
+
+    if not eligible:
+        return None
+
+    # Prefer the highest available link category, then rank within it by
+    # book-match plus the explicit category bonus. Other relevant pages remain
+    # a final fallback and social links receive a small penalty when alternatives exist.
+    available_categories = {item[2]["link_category"] for item in eligible}
+    chosen_category = next((category for category in ("ebook", "sales", "review", "other")
+                            if category in available_categories), "other")
+    same_category = [item for item in eligible if item[2]["link_category"] == chosen_category]
+    has_non_social_option = any(
+        not _is_social_url(item[2].get("href", ""), item[2].get("title", ""))
+        for item in same_category
+    )
+    ranked: list[tuple[float, float, dict[str, str]]] = []
+    for book_score, category_bonus, item in same_category:
+        social_penalty = -0.10 if has_non_social_option and _is_social_url(
+            item.get("href", ""), item.get("title", "")
+        ) else 0.0
+        final_score = book_score + category_bonus + social_penalty
+        item["category_priority_score"] = f"{category_bonus + social_penalty:.2f}"
+        item["final_score"] = f"{final_score:.3f}"
+        ranked.append((final_score, book_score, item))
+    return max(ranked, key=lambda value: (value[0], value[1]))[2]
+
+
 def _search_best_link(
-    keywords: list[str], text: str
-) -> tuple[str, str, list[dict[str, str]]]:
-    if not keywords:
-        return "", "Khong co du tu de tim kiem.", []
+    keywords: list[str], text: str, title: str = "", author: str = "",
+    keyword_callback: Callable[[], list[str]] | None = None, publisher: str = "",
+) -> tuple[str, str, list[dict[str, str]], bool]:
+    if not keywords and not title and not author and keyword_callback is None:
+        return "", "Khong co du thong tin de tim kiem.", [], False
 
     try:
         import requests
-        from bs4 import BeautifulSoup
     except ImportError as exc:
-        raise RuntimeError("Chua cai requests/beautifulsoup4. Hay lam theo README.md.") from exc
+        raise RuntimeError("Chua cai requests. Hay lam theo README.md.") from exc
 
-    # Keep the query short while preserving likely title and author phrases.
-    query_parts: list[str] = []
-    seen_query_terms: set[str] = set()
-    for keyword in keywords:
-        normalized = re.sub(r"[^\w\s'-]", " ", keyword, flags=re.UNICODE).strip()
-        for token in normalized.split():
-            if token.casefold() not in seen_query_terms:
-                query_parts.append(token)
-                seen_query_terms.add(token.casefold())
-            if len(query_parts) >= 6:
-                break
-        if len(query_parts) >= 6:
-            break
+    exact_queries: list[tuple[int, str]] = []
+    if title:
+        title_variants = _text_variants(title)
+        author_variants = _text_variants(author) if author else [""]
+        for title_variant in title_variants:
+            for author_variant in author_variants:
+                exact_title = f'"{title_variant}"'
+                exact_author = f' "{author_variant}"' if author_variant else ""
+                prefix = f"{exact_title}{exact_author}"
+                exact_queries.extend((
+                    (1, f'{prefix} (ebook OR pdf OR epub)'),
+                    (2, f'{prefix} (sách OR tiki OR fahasa)'),
+                    (3, f'{prefix} (review OR "đánh giá")'),
+                ))
 
-    query = " ".join(query_parts)
-    if len(query) < 4:
-        query = re.sub(r"\s+", " ", text).strip()[:180]
-    if not query:
-        return "", "Khong tao duoc cau truy van.", []
+    def deduplicate_queries(queries: list[tuple[int, str]]) -> list[tuple[int, str]]:
+        unique: list[tuple[int, str]] = []
+        seen: set[str] = set()
+        for tier, query in queries:
+            query = query.strip()
+            if query and query not in seen:
+                unique.append((tier, query))
+                seen.add(query)
+        return unique
 
-    try:
-        response = requests.get(
-            "https://www.bing.com/search",
-            params={"q": query, "setlang": "vi-VN", "cc": "VN"},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=15,
-        )
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-        results = []
-        for block in soup.select("li.b_algo")[:5]:
-            anchor = block.select_one("h2 a[href]")
-            if not anchor:
-                continue
-            snippet = block.select_one(".b_caption p") or block.select_one("p")
-            results.append({
-                "title": anchor.get_text(" ", strip=True),
-                "href": _unwrap_bing_url(anchor["href"]),
-                "body": snippet.get_text(" ", strip=True) if snippet else "",
-            })
-        if not results:
-            return "", f"Bing khong tra ve ket qua cho: {query}", []
+    exact_queries = deduplicate_queries(exact_queries)
+    cse_api_key, cse_id = _google_search_credentials()
+    cse_api_disabled = False
+    metadata_query = f"intitle:{title}" if title else ""
+    if metadata_query and author:
+        metadata_query += f" inauthor:{author}"
+    seen_links: set[str] = set()
+    found_results: list[dict[str, str]] = []
+    last_error = ""
+    search_diagnostics: dict[str, str] = {}
+    network_requested = False
 
-        # Compare the five Bing result titles/snippets against extracted phrases.
-        query_terms = _normalized_terms(" ".join(keywords[:5]))
-        if query_terms:
-            def relevance(item: dict, rank: int) -> float:
-                title_terms = _normalized_terms(item.get("title", ""))
-                description_terms = _normalized_terms(item.get("body", ""))
-                url_terms = _normalized_terms(item.get("href", ""))
-                title_score = len(query_terms & title_terms) / len(query_terms)
-                description_score = len(query_terms & description_terms) / len(query_terms)
-                url_score = len(query_terms & url_terms) / len(query_terms)
-                rank_bonus = 1 / rank
-                return 0.60 * title_score + 0.25 * description_score + 0.10 * url_score + 0.05 * rank_bonus
+    def run_queries(queries: list[tuple[int, str]]) -> tuple[str, str, list[dict[str, str]]] | None:
+        nonlocal last_error, network_requested, cse_api_disabled
+        for query_tier, query in queries:
+            for source in ("Google Books", "Google Search", "Google CSE", "DuckDuckGo"):
+                try:
+                    if source == "Google CSE" and (
+                        not cse_api_key or not cse_id or cse_api_disabled
+                    ):
+                        continue
+                    provider_query = metadata_query if source == "Google Books" else query
+                    if source == "Google Books" and not provider_query:
+                        continue
+                    cached_results = _load_search_cache(source, provider_query)
+                    from_cache = cached_results is not None
+                    tier_results = cached_results or []
+                    if not from_cache:
+                        if source == "Google Books":
+                            network_requested = True
+                            params = {"q": provider_query, "maxResults": 5, "printType": "books"}
+                            if _looks_vietnamese(title or text):
+                                params["langRestrict"] = "vi"
+                            with requests.get(
+                                "https://www.googleapis.com/books/v1/volumes",
+                                params=params, timeout=15,
+                            ) as response:
+                                response.raise_for_status()
+                                payload = response.json()
+                            if not payload.get("items") and "langRestrict" in params:
+                                params.pop("langRestrict", None)
+                                with requests.get(
+                                    "https://www.googleapis.com/books/v1/volumes",
+                                    params=params, timeout=15,
+                                ) as response:
+                                    response.raise_for_status()
+                                    payload = response.json()
+                            for volume in payload.get("items", [])[:5]:
+                                info = volume.get("volumeInfo", {})
+                                href = info.get("infoLink", "")
+                                if not href:
+                                    continue
+                                book_title = info.get("title", "")
+                                authors = info.get("authors", [])
+                                body = " | ".join([
+                                    ", ".join(authors), info.get("publisher", ""),
+                                    info.get("description", "")[:500],
+                                ]).strip(" |")
+                                tier_results.append({
+                                    "title": book_title, "href": href, "body": body,
+                                    "source": source, "query": provider_query,
+                                    "canonical_title": book_title,
+                                    "canonical_author": ", ".join(authors),
+                                })
+                        elif source == "Google Search":
+                            from googlesearch import search
 
-            ranked = []
-            for rank, item in enumerate(results, start=1):
-                title_terms = _normalized_terms(item.get("title", ""))
-                description_terms = _normalized_terms(item.get("body", ""))
-                title_matches = len(query_terms & title_terms)
-                all_matches = len(query_terms & (title_terms | description_terms))
-                # A single generic word (for example "light" or "home") is not
-                # enough evidence that a result identifies the photographed book.
-                if title_matches < 2 and all_matches < 3:
-                    continue
-                ranked.append((relevance(item, rank), item))
+                            _wait_for_google_search_slot()
+                            network_requested = True
+                            google_results = search(
+                                query,
+                                lang="vi",
+                                region="vn",
+                                advanced=True,
+                                num_results=5,
+                                sleep_interval=2,
+                            )
+                            for item in google_results or []:
+                                href = getattr(item, "url", "")
+                                if not href:
+                                    continue
+                                tier_results.append({
+                                    "title": getattr(item, "title", ""),
+                                    "href": href,
+                                    "body": getattr(item, "description", ""),
+                                    "source": source,
+                                    "query": query,
+                                })
+                        elif source == "Google CSE":
+                            network_requested = True
+                            with requests.get(
+                                "https://www.googleapis.com/customsearch/v1",
+                                params={
+                                    "key": cse_api_key, "cx": cse_id, "q": query,
+                                    "lr": "lang_vi", "gl": "vn", "num": 5,
+                                }, timeout=15,
+                            ) as response:
+                                if not response.ok:
+                                    try:
+                                        api_message = response.json().get("error", {}).get("message", "")
+                                    except (ValueError, AttributeError):
+                                        api_message = ""
+                                    if response.status_code in {401, 403}:
+                                        cse_api_disabled = True
+                                    message = f"Google CSE HTTP {response.status_code}"
+                                    if api_message:
+                                        message += f": {api_message}"
+                                    raise RuntimeError(message)
+                                payload = response.json()
+                            for item in payload.get("items", [])[:5]:
+                                href = item.get("link", "")
+                                if href:
+                                    tier_results.append({
+                                        "title": item.get("title", ""),
+                                        "href": href,
+                                        "body": item.get("snippet", ""),
+                                        "source": source,
+                                        "query": query,
+                                    })
+                        else:
+                            from ddgs import DDGS
 
-            if not ranked:
-                return "", f"Bing co ket qua nhung khong khop tu khoa: {query}", results
-            _best_score, best = max(ranked, key=lambda pair: pair[0])
-        else:
-            best = results[0]
-        link = best.get("href", "")
-        if not link:
-            return "", f"Bing khong tra ve link cho: {query}", results
-        return link, query, results
-    except Exception as exc:  # network blocks/rate limits should not stop the other pages
-        details = re.sub(r"\s+", " ", str(exc)).strip()[:180]
-        return "", f"Loi tim kiem ({type(exc).__name__}): {details} | Query: {query}", []
+                            searcher = DDGS(timeout=15)
+                            network_requested = True
+                            ddgs_results = searcher.text(
+                                query,
+                                max_results=5,
+                                safesearch="off",
+                                backend="auto",
+                            )
+                            for item in ddgs_results or []:
+                                href = item.get("href") or item.get("url") or ""
+                                if not href:
+                                    continue
+                                tier_results.append({
+                                    "title": item.get("title", ""),
+                                    "href": href,
+                                    "body": item.get("body", ""),
+                                    "source": source,
+                                    "query": query,
+                                })
 
+                    # Reject malformed URLs before ranking; a cache hit is revalidated too.
+                    tier_results = [
+                        item for item in tier_results
+                        if item.get("href")
+                        and urlparse(item["href"]).scheme in {"http", "https"}
+                        and urlparse(item["href"]).hostname
+                    ]
+                    if not tier_results:
+                        last_error = f"{source} khong tra ve ket qua moi cho: {query}"
+                        search_diagnostics[source] = last_error
+                        continue
 
-def _unwrap_bing_url(url: str) -> str:
-    """Decode Bing's tracked redirect URL when it contains an encoded target."""
-    parsed = urlparse(url)
-    encoded = parse_qs(parsed.query).get("u", [""])[0]
-    if encoded.startswith("a1"):
+                    # Keep the first valid URLs in provider/query order. No
+                    # relevance scoring or category ranking is applied here.
+                    if not from_cache:
+                        _save_search_cache(source, provider_query, tier_results[:10])
+                    for item in tier_results:
+                        for score_key in (
+                            "book_match_score", "title_match_score", "author_match_score",
+                            "semantic_match_score", "link_category", "category_priority_score",
+                            "relevance_gate", "final_score",
+                        ):
+                            item.pop(score_key, None)
+                        href = item.get("href", "")
+                        if href in seen_links:
+                            continue
+                        seen_links.add(href)
+                        found_results.append(item)
+                        if len(found_results) >= 10:
+                            first = found_results[0]
+                            return (
+                                first["href"],
+                                f"{first.get('source', '')}: {first.get('query', '')}",
+                                found_results[:10],
+                            )
+                except Exception as exc:  # blocks/rate limits should not stop the other source/pages
+                    details = re.sub(r"\s+", " ", str(exc)).strip()[:180]
+                    last_error = f"Loi {source} ({type(exc).__name__}): {details} | Query: {query}"
+                    search_diagnostics[source] = last_error
+        if found_results:
+            first = found_results[0]
+            return (
+                first["href"],
+                f"{first.get('source', '')}: {first.get('query', '')}",
+                found_results[:10],
+            )
+        return None
+
+    winner = run_queries(exact_queries)
+    if winner and len(found_results) >= 10:
+        return (*winner, network_requested)
+
+    # First loosen the query without adding KeyBERT terms or Boolean operators.
+    simple_terms = [term for term in (title, author) if term.strip()]
+    if simple_terms and len(found_results) < 10:
+        simple_terms.append("sách" if _book_query_term(text) != "book" else "book")
+        simple_query = " ".join(simple_terms)
+        winner = run_queries([(4, simple_query)])
+        if winner and len(found_results) >= 10:
+            return (*winner, network_requested)
+
+    # Retry with only the title if OCR got the author wrong or query terms
+    # from the cover make the search too restrictive.
+    if title and len(found_results) < 10:
+        winner = run_queries([(4, variant) for variant in _text_variants(title)])
+        if winner and len(found_results) >= 10:
+            return (*winner, network_requested)
+
+    if keyword_callback is not None and not keywords:
         try:
-            padding = "=" * (-len(encoded[2:]) % 4)
-            return base64.urlsafe_b64decode(encoded[2:] + padding).decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
-            pass
-    return url
+            keywords = keyword_callback()
+        except Exception as exc:
+            details = re.sub(r"\s+", " ", str(exc)).strip()[:160]
+            last_error = f"KeyBERT du phong loi: {type(exc).__name__}: {details}"
+
+    fallback_terms = _fallback_query_terms(keywords, title, author, publisher)
+    if fallback_terms and len(found_results) < 10:
+        fallback_query = " ".join([*fallback_terms, _book_query_term(text)])
+        if not any(query == fallback_query for _tier, query in exact_queries):
+            winner = run_queries([(5, fallback_query)])
+            if winner and len(found_results) >= 10:
+                return (*winner, network_requested)
+
+    if found_results:
+        first = found_results[0]
+        return (
+            first["href"],
+            f"{first.get('source', '')}: {first.get('query', '')}",
+            found_results[:10],
+            network_requested,
+        )
+
+    if not exact_queries and not fallback_terms:
+        last_error = last_error or "Khong co du thong tin de tim kiem."
+    no_links_note = (
+        "Không lấy được link nào từ công cụ tìm kiếm (API/mạng lỗi hoặc query không trả kết quả)."
+    )
+    if last_error:
+        detail = " | ".join(search_diagnostics.values()) or last_error
+        no_links_note += " Chi tiết: " + detail[:900]
+    return "", no_links_note, [], network_requested
 
 
 def _normalized_terms(value: str) -> set[str]:
+    # NFD does not decompose Vietnamese đ/Đ, so normalize it explicitly.
+    value = value.replace("đ", "d").replace("Đ", "D")
     ascii_text = "".join(
         char for char in unicodedata.normalize("NFD", value.casefold())
         if unicodedata.category(char) != "Mn"
@@ -285,7 +1355,7 @@ def process_pdf(
     output_path: str | Path = "ket_qua.txt",
     progress_callback: ProgressCallback | None = None,
 ) -> list[CoverResult]:
-    """Process six covers per page and save OCR, keywords, and Bing results."""
+    """Process six covers per page and save OCR, keywords, and web results."""
     if not pdf_bytes:
         raise ValueError("File PDF dang rong.")
 
@@ -294,15 +1364,15 @@ def process_pdf(
     except Exception as exc:
         raise ValueError("Khong mo duoc PDF. Hay kiem tra file co bi hong khong.") from exc
 
-    if document.page_count == 0:
-        raise ValueError("PDF khong co trang nao.")
-
-    ocr = _make_ocr()
     keyword_model = None
     results: list[CoverResult] = []
-    total = document.page_count * 6
 
     try:
+        if document.page_count == 0:
+            raise ValueError("PDF khong co trang nao.")
+
+        ocr = _make_ocr()
+        total = document.page_count * 6
         for page_number, page in enumerate(document, start=1):
             page_image = _prepare_page(page)
             for row, column, cover_image in _split_page_covers(page_image):
@@ -313,19 +1383,69 @@ def process_pdf(
                         total,
                         f"Bia {cover_number}/{total} (trang {page_number}, hang {row}, cot {column}): OCR va tim kiem",
                     )
-                text = _ocr_page(ocr, cover_image)
+                ocr_lines = _ocr_page(ocr, cover_image)
+                raw_text = _lines_to_text(ocr_lines)
+                title_raw, author_raw, publisher_raw = _extract_cover_fields(
+                    ocr_lines, restore_vietnamese=False
+                )
+                restored_lines = _restore_ocr_lines(ocr_lines)
+                text = _lines_to_text(restored_lines)
+                title, author, publisher = _extract_cover_fields(restored_lines)
+                network_requested = False
 
                 if text.strip():
-                    keywords, keyword_model = _extract_keywords(text, keyword_model)
-                    link, search_info, search_results = _search_best_link(keywords, text)
+                    keyword_error = ""
+                    keywords = []
+                    keywords_ready = False
+
+                    def ensure_keywords() -> list[str]:
+                        nonlocal keyword_model, keywords, keyword_error, keywords_ready
+                        if not keywords_ready:
+                            keywords_ready = True
+                            try:
+                                keywords, keyword_model = _extract_keywords(text, keyword_model)
+                            except Exception as exc:
+                                keywords = []
+                                keyword_error = (
+                                    f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
+                                )
+                        return keywords
+
+                    # Short/missing titles need keywords immediately; otherwise defer
+                    # KeyBERT until both exact-query tiers fail.
+                    if not title or len(title.strip()) < 6:
+                        ensure_keywords()
+                    link, search_info, search_results, network_requested = _search_best_link(
+                        keywords, text, title, author, ensure_keywords, publisher
+                    )
                     note = "" if link else search_info
+                    if not link and keyword_error:
+                        note = f"{note} | {keyword_error}" if note else keyword_error
                 else:
                     keywords, link, search_results = [], "", []
                     note = "OCR khong nhan ra chu tren bia nay."
 
-                results.append(CoverResult(cover_number, page_number, row, column, text, keywords, link, search_results, note))
+                results.append(CoverResult(
+                    cover_number=cover_number,
+                    page_number=page_number,
+                    row=row,
+                    column=column,
+                    ocr_text=raw_text,
+                    keywords=keywords,
+                    link=link,
+                    search_results=search_results,
+                    note=note,
+                    title=title,
+                    author=author,
+                    publisher=publisher,
+                    title_variants=_text_variants(title),
+                    normalized_ocr_text=_normalize_ocr_text(text),
+                    title_raw=title_raw,
+                    author_raw=author_raw,
+                    publisher_raw=publisher_raw,
+                ))
                 # Space out searches to reduce rate limiting by the provider.
-                if cover_number < total:
+                if network_requested and cover_number < total:
                     time.sleep(1)
 
     finally:
@@ -342,7 +1462,7 @@ def process_image(
     output_path: str | Path = "ket_qua.txt",
     progress_callback: ProgressCallback | None = None,
 ) -> list[CoverResult]:
-    """Process one uploaded cover and save OCR, keywords, and Bing results."""
+    """Process one uploaded cover and save OCR, keywords, and web results."""
     if not image_bytes:
         raise ValueError("File anh dang rong.")
 
@@ -351,16 +1471,62 @@ def process_image(
         progress_callback(1, 1, "Anh 1/1: OCR va tim kiem")
 
     ocr = _make_ocr()
-    text = _ocr_page(ocr, image)
+    ocr_lines = _ocr_page(ocr, image)
+    raw_text = _lines_to_text(ocr_lines)
+    title_raw, author_raw, publisher_raw = _extract_cover_fields(
+        ocr_lines, restore_vietnamese=False
+    )
+    restored_lines = _restore_ocr_lines(ocr_lines)
+    text = _lines_to_text(restored_lines)
+    title, author, publisher = _extract_cover_fields(restored_lines)
     if text.strip():
-        keywords, _keyword_model = _extract_keywords(text)
-        link, search_info, search_results = _search_best_link(keywords, text)
+        keyword_error = ""
+        keywords: list[str] = []
+        keywords_ready = False
+        keyword_model = None
+
+        def ensure_keywords() -> list[str]:
+            nonlocal keyword_model, keywords, keyword_error, keywords_ready
+            if not keywords_ready:
+                keywords_ready = True
+                try:
+                    keywords, keyword_model = _extract_keywords(text, keyword_model)
+                except Exception as exc:
+                    keywords = []
+                    keyword_error = f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
+            return keywords
+
+        if not title or len(title.strip()) < 6:
+            ensure_keywords()
+        link, search_info, search_results, _network_requested = _search_best_link(
+            keywords, text, title, author, ensure_keywords, publisher
+        )
         note = "" if link else search_info
+        if not link and keyword_error:
+            note = f"{note} | {keyword_error}" if note else keyword_error
     else:
         keywords, link, search_results = [], "", []
         note = "OCR khong nhan ra chu tren anh nay."
 
-    results = [CoverResult(1, None, None, None, text, keywords, link, search_results, note)]
+    results = [CoverResult(
+        cover_number=1,
+        page_number=None,
+        row=None,
+        column=None,
+        ocr_text=raw_text,
+        keywords=keywords,
+        link=link,
+        search_results=search_results,
+        note=note,
+        title=title,
+        author=author,
+        publisher=publisher,
+        title_variants=_text_variants(title),
+        normalized_ocr_text=_normalize_ocr_text(text),
+        title_raw=title_raw,
+        author_raw=author_raw,
+        publisher_raw=publisher_raw,
+    )]
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(format_results(results), encoding="utf-8")
@@ -379,19 +1545,37 @@ def format_results(results: list[CoverResult]) -> str:
         lines.append(f"Bìa {result.cover_number:02d} ({location})")
         lines.append("Văn bản OCR:")
         lines.append(result.ocr_text.strip() or "(Không nhận dạng được chữ)")
+        normalized_text = result.safe_normalized_ocr_text
+        if normalized_text and normalized_text != result.ocr_text:
+            lines.append("Văn bản OCR đã chuẩn hóa/khôi phục dấu:")
+            lines.append(normalized_text)
+        lines.append("Tên sách (ước tính từ cỡ chữ): " + (result.title or "(chưa nhận diện được)"))
+        if result.title_raw and result.title_raw != result.title:
+            lines.append("Tên sách OCR gốc: " + result.title_raw)
+        lines.append("Tác giả (ước tính từ cỡ chữ): " + (result.author or "(chưa nhận diện được)"))
+        if result.author_raw and result.author_raw != result.author:
+            lines.append("Tác giả OCR gốc: " + result.author_raw)
+        lines.append("Nhà xuất bản: " + (result.publisher or "(chưa nhận diện được)"))
+        if result.publisher_raw and result.publisher_raw != result.publisher:
+            lines.append("Nhà xuất bản OCR gốc: " + result.publisher_raw)
+        if result.title_variants:
+            lines.append("Biến thể truy vấn tên sách: " + " | ".join(result.title_variants))
         lines.append("Từ khóa KeyBERT: " + (", ".join(result.keywords) if result.keywords else "(không có)"))
-        lines.append("Link phù hợp nhất: " + (result.link or "(chưa chọn được link phù hợp)"))
-        lines.append("Các link Bing tìm được:")
+        lines.append("Link đầu tiên tìm được: " + (result.link or "(chưa tìm được link)"))
+        lines.append("Các link tìm được:")
         if result.search_results:
             for index, candidate in enumerate(result.search_results, start=1):
                 title = candidate.get("title", "") or "(không có tiêu đề)"
                 href = candidate.get("href", "")
                 body = candidate.get("body", "")
-                lines.append(f"{index}. {title}\n   {href}")
+                source = f"[{candidate['source']}] " if candidate.get("source") else ""
+                lines.append(f"{index}. {source}{title}\n   {href}")
+                if candidate.get("query"):
+                    lines.append(f"   Query: {candidate['query']}")
                 if body:
                     lines.append(f"   {body}")
         else:
-            lines.append("(Không nhận được link kết quả từ Bing)")
+            lines.append("(Không nhận được link kết quả từ các nguồn tìm kiếm)")
         if result.note:
             lines.append(f"Ghi chú: {result.note}")
         lines.append("")
