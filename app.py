@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -128,14 +129,14 @@ class ResultCard(QFrame):
         details.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         details.setOpenExternalLinks(True)
         details.setStyleSheet(
-            "QLabel#resultBody { color: #365860; font-size: 13px; }"
-            "QLabel#resultBody a { color: #438e95; text-decoration: none; }"
-            "QLabel#resultBody .section { color: #789397; font-size: 10px;"
+            "QLabel#resultBody { color: #35566a; font-size: 13px; }"
+            "QLabel#resultBody a { color: #4b8eaf; text-decoration: none; }"
+            "QLabel#resultBody .section { color: #8298a4; font-size: 10px;"
             " font-weight: 700; letter-spacing: 1px; margin-top: 8px; }"
-            "QLabel#resultBody .muted { color: #819699; }"
-            "QLabel#resultBody .ocr { background: #f1f8f7; padding: 9px;"
+            "QLabel#resultBody .muted { color: #81919a; }"
+            "QLabel#resultBody .ocr { background: #f2f7fa; padding: 9px;"
             " border-radius: 8px; }"
-            "QLabel#resultBody .chip { background: #e5f3f2; color: #438087;"
+            "QLabel#resultBody .chip { background: #e4f1f7; color: #4e8098;"
             " padding: 4px 8px; border-radius: 9px; }"
             "QLabel#resultBody .links { margin-top: 5px; }"
         )
@@ -146,8 +147,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Tìm Sách · Trợ lý bìa sách")
-        self.resize(1040, 760)
-        self.setMinimumSize(700, 560)
+        self.resize(1180, 800)
+        self.setMinimumSize(840, 600)
         self.selected_path: Path | None = None
         self.thread: QThread | None = None
         self.worker: ProcessingWorker | None = None
@@ -158,19 +159,85 @@ class MainWindow(QMainWindow):
         self._show_welcome()
 
     def _build_ui(self) -> None:
+        # [ĐÃ SỬA] Bố cục kiểu ChatGPT: thanh bên, lịch sử và khung hội thoại.
         root = QWidget()
-        root_layout = QVBoxLayout(root)
+        root_layout = QHBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(258)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(16, 20, 16, 18)
+        side.setSpacing(14)
+
+        brand = QLabel("📚  Tìm Sách")
+        brand.setObjectName("brand")
+        side.addWidget(brand)
+
+        self.new_chat_button = QPushButton("＋  Cuộc trò chuyện mới")
+        self.new_chat_button.setObjectName("newChat")
+        self.new_chat_button.clicked.connect(self._reset_chat)
+        side.addWidget(self.new_chat_button)
+
+        section = QLabel("LỊCH SỬ")
+        section.setObjectName("sideSection")
+        side.addWidget(section)
+
+        self.history_search = QLineEdit()
+        self.history_search.setObjectName("historySearch")
+        self.history_search.setPlaceholderText("⌕  Tìm cuộc trò chuyện")
+        self.history_search.setReadOnly(True)
+        side.addWidget(self.history_search)
+
+        self.history_scroll = QScrollArea()
+        self.history_scroll.setObjectName("historyScroll")
+        self.history_scroll.setWidgetResizable(True)
+        self.history_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.history_list = QWidget()
+        self.history_list.setObjectName("historyList")
+        self.history_layout = QVBoxLayout(self.history_list)
+        self.history_layout.setContentsMargins(0, 0, 0, 0)
+        self.history_layout.setSpacing(5)
+        self.history_scroll.setWidget(self.history_list)
+        side.addWidget(self.history_scroll, 1)
+
+        # [GIAO DIỆN MẪU] Các mục bên dưới chỉ minh họa cách lịch sử sẽ hiển thị.
+        for group_name, titles in (
+            ("Hôm nay", ("Tìm sách từ ảnh bìa", "Tên sách và tác giả")),
+            ("Hôm qua", ("Gợi ý sách thiếu nhi",)),
+            ("7 ngày qua", ("Tìm sách kỹ năng sống",)),
+        ):
+            heading = QLabel(group_name)
+            heading.setObjectName("historyGroup")
+            self.history_layout.addWidget(heading)
+            for title in titles:
+                item = QLabel(title)
+                item.setObjectName("historyItem")
+                item.setToolTip("Mục mẫu để xem bố cục lịch sử")
+                self.history_layout.addWidget(item)
+        self.history_layout.addStretch(1)
+
+        tip = QLabel("Lịch sử thật sẽ được nối sau.")
+        tip.setObjectName("sideCaption")
+        tip.setWordWrap(True)
+        side.addWidget(tip)
+        formats = QLabel("Hỗ trợ JPG · PNG · WEBP · PDF")
+        formats.setObjectName("sideCaption")
+        formats.setWordWrap(True)
+        side.addWidget(formats)
+        root_layout.addWidget(sidebar)
 
         content = QWidget()
         content.setObjectName("content")
         column = QVBoxLayout(content)
-        column.setContentsMargins(30, 24, 30, 22)
-        column.setSpacing(12)
+        column.setContentsMargins(34, 24, 34, 22)
+        column.setSpacing(14)
 
         topbar = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("📚  Tìm Sách")
+        title = QLabel("Trợ lý tìm sách")
         title.setObjectName("pageTitle")
         subtitle = QLabel("Tìm thông tin sách từ ảnh bìa hoặc PDF")
         subtitle.setObjectName("subtitle")
@@ -178,10 +245,6 @@ class MainWindow(QMainWindow):
         title_box.addWidget(subtitle)
         topbar.addLayout(title_box)
         topbar.addStretch(1)
-        self.new_chat_button = QPushButton("Làm mới")
-        self.new_chat_button.setObjectName("newChat")
-        self.new_chat_button.clicked.connect(self._reset_chat)
-        topbar.addWidget(self.new_chat_button)
         self.save_button = QPushButton("↓  Xuất kết quả TXT")
         self.save_button.setObjectName("saveButton")
         self.save_button.setEnabled(False)
@@ -241,36 +304,55 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
     def _apply_style(self) -> None:
+        # [ĐÃ SỬA] Giao diện xanh pastel và kiểu hiển thị các mục lịch sử.
         self.setStyleSheet(
-            "QMainWindow { background: #f2f8f8; }"
-            "QWidget#content { background: #f2f8f8; }"
-            "QLabel#pageTitle { color: #244b53; font-size: 24px; font-weight: 750; }"
-            "QLabel#subtitle, QLabel#status { color: #789096; font-size: 12px; }"
-            "QPushButton#newChat, QPushButton#saveButton { background: #ffffff; color: #42636a;"
-            " border: 1px solid #dce9e9; border-radius: 10px; padding: 9px 13px; font-weight: 600; }"
-            "QPushButton#newChat:hover, QPushButton#saveButton:hover { background: #e8f5f4; border-color: #afd6d4; }"
+            "QMainWindow { background: #f7fafc; }"
+            "QWidget#content { background: #f7fafc; }"
+            "QFrame#sidebar { background: #eaf3f8; border-right: 1px solid #d9e8ef; }"
+            "QLabel#brand { color: #244b62; font-size: 19px; font-weight: 750; padding: 4px 2px; }"
+            "QLabel#sideSection { color: #7893a2; font-size: 10px; font-weight: 700;"
+            " letter-spacing: 1px; padding: 12px 3px 2px; }"
+            "QLabel#tip { color: #55717f; background: #f4f9fc; border: 1px solid #dceaf1;"
+            " border-radius: 12px; padding: 13px; font-size: 12px; }"
+            "QLabel#sideCaption { color: #7893a2; font-size: 11px; padding: 4px; }"
+            "QLineEdit#historySearch { color: #456579; background: #f8fbfd;"
+            " border: 1px solid #d8e7ef; border-radius: 9px; padding: 9px 10px; font-size: 12px; }"
+            "QLineEdit#historySearch:focus { border-color: #9dc6da; }"
+            "QLineEdit#historySearch::placeholder { color: #91a4ae; }"
+            "QScrollArea#historyScroll { background: transparent; border: 0; }"
+            "QWidget#historyList { background: transparent; }"
+            "QLabel#historyGroup { color: #8198a5; font-size: 10px; font-weight: 700;"
+            " padding: 12px 8px 4px; }"
+            "QLabel#historyItem { color: #496779; background: transparent; border-radius: 8px;"
+            " padding: 9px 10px; font-size: 12px; }"
+            "QLabel#pageTitle { color: #263f50; font-size: 22px; font-weight: 700; }"
+            "QLabel#subtitle, QLabel#status { color: #80919d; font-size: 12px; }"
+            "QPushButton#newChat, QPushButton#saveButton { background: #ffffff; color: #456579;"
+            " border: 1px solid #d8e7ef; border-radius: 10px; padding: 10px 12px; font-weight: 600; }"
+            "QPushButton#newChat { text-align: left; }"
+            "QPushButton#newChat:hover, QPushButton#saveButton:hover { background: #dceef7; border-color: #b8d8e8; }"
             "QPushButton#newChat:disabled { color: #aababb; }"
             "QScrollArea#conversationScroll { background: transparent; }"
             "QWidget#conversationScroll QWidget { background: transparent; }"
-            "QFrame#composer { background: white; border: 1px solid #dcebea;"
-            " border-radius: 16px; }"
-            "QPushButton#attachButton { background: #e4f3f2; color: #397277;"
+            "QFrame#composer { background: white; border: 1px solid #d8e7ef;"
+            " border-radius: 18px; }"
+            "QPushButton#attachButton { background: #e8f3f8; color: #477894;"
             " border: 0; border-radius: 10px; padding: 9px 12px; font-weight: 650; }"
-            "QPushButton#attachButton:hover { background: #d4ebea; }"
-            "QLabel#fileLabel, QLabel#promptLabel { color: #678187; font-size: 12px; }"
-            "QPushButton#sendButton { background: #79b9bc; color: white;"
+            "QPushButton#attachButton:hover { background: #d8eaf3; }"
+            "QLabel#fileLabel, QLabel#promptLabel { color: #6f8593; font-size: 12px; }"
+            "QPushButton#sendButton { background: #83b9d2; color: white;"
             " border: 0; border-radius: 10px; padding: 10px 17px; font-weight: 700; }"
-            "QPushButton#sendButton:hover { background: #5b9fa4; }"
-            "QPushButton#sendButton:disabled { background: #c4dedd; color: #f8ffff; }"
+            "QPushButton#sendButton:hover { background: #659fbd; }"
+            "QPushButton#sendButton:disabled { background: #c5dce8; color: #f8ffff; }"
             "QProgressBar#progress { height: 7px; border: 0; border-radius: 3px;"
-            " background: #dfebeb; }"
-            "QProgressBar#progress::chunk { background: #78babc; border-radius: 3px; }"
-            "QFrame#resultCard { background: white; border: 1px solid #dcebea;"
+            " background: #e3edf2; }"
+            "QProgressBar#progress::chunk { background: #83b9d2; border-radius: 3px; }"
+            "QFrame#resultCard { background: white; border: 1px solid #dce8ee;"
             " border-radius: 14px; }"
-            "QLabel#resultHeading { color: #315960; font-size: 15px; font-weight: 700; }"
-            "QLabel#assistantBubble { color: #49666d; background: #e5f1f0;"
+            "QLabel#resultHeading { color: #31566a; font-size: 15px; font-weight: 700; }"
+            "QLabel#assistantBubble { color: #4b6370; background: #edf4f7;"
             " border-radius: 12px; padding: 12px 15px; font-size: 13px; }"
-            "QLabel#userBubble { color: #315960; background: #d8eeee;"
+            "QLabel#userBubble { color: #355b70; background: #dceef6;"
             " border-radius: 12px; padding: 11px 15px; font-size: 13px; }"
         )
 
@@ -285,7 +367,7 @@ class MainWindow(QMainWindow):
         bubble = QLabel(text)
         bubble.setObjectName("userBubble" if user else "assistantBubble")
         bubble.setWordWrap(True)
-        bubble.setMaximumWidth(560)
+        bubble.setMaximumWidth(700)
         bubble.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
         if user:
             layout.addStretch(1)
