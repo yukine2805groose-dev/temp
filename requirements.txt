@@ -1,6 +1,6 @@
 # Nen dung Python 3.10 (64-bit) tren Windows de phu hop voi PaddlePaddle.
 streamlit>=1.37,<2
-PySide6-Essentials>=6.6,<7
+PySide6>=6.7,<7
 PyMuPDF>=1.24,<2
 Pillow>=10,<12
 # Use only the headless variant; PaddleOCR dependencies must not coexist with full/contrib OpenCV.

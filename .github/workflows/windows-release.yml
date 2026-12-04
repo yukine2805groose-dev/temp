@@ -1,0 +1,88 @@
+name: Build Tìm Sách for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tên phiên bản phát hành, ví dụ v1.0.0"
+        required: true
+        default: "v1.0.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Nâng cấp pip
+        run: python -m pip install --upgrade pip
+
+      - name: Cài PyTorch bản CPU
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu --no-deps
+
+      - name: Cài thư viện của ứng dụng
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Cài Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Đóng gói ứng dụng Windows
+        run: >-
+          python -m PyInstaller --noconfirm --clean --windowed --onedir
+          --name TimSach
+          --collect-all PySide6
+          --collect-all paddleocr
+          --collect-all paddle
+          --collect-all torch
+          --collect-all keybert
+          --collect-all sentence_transformers
+          --collect-all pymupdf
+          app.py
+
+      - name: Tạo file tải về
+        run: |
+          Copy-Item README_PORTABLE.txt dist/TimSach/README.txt
+          python package_windows.py
+          $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($compiler) {
+            $compilerPath = $compiler.Source
+          } else {
+            $programFiles = [Environment]::GetFolderPath('ProgramFilesX86')
+            $compilerPath = Join-Path $programFiles 'Inno Setup 6\ISCC.exe'
+            if (-not (Test-Path $compilerPath)) {
+              throw 'Không tìm thấy Inno Setup Compiler.'
+            }
+          }
+          & $compilerPath installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-Item installer/TimSach-Setup.exe
+          if ($installer.Length -ge 2GB) {
+            throw 'TimSach-Setup.exe vượt giới hạn 2 GiB cho mỗi file GitHub Release.'
+          }
+
+      - name: Phát hành bản tải về trên GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: Tìm Sách ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          body_path: README_RELEASE.md
+          files: |
+            installer/TimSach-Setup.exe
+            dist/TimSach-Windows-x64.zip
+          overwrite_files: true
+          fail_on_unmatched_files: true
