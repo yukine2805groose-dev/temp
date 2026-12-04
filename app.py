@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import html
 import json
+import logging
+import multiprocessing
 import shutil
 import sys
+from functools import partial
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,7 +31,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from manguon import CoverResult, format_results, process_image, process_pdf
+from manguon import (
+    CoverResult,
+    configure_logging,
+    format_results,
+    process_image,
+    process_pdf,
+)
 
 
 APP_NAME = "TimSach"
@@ -56,6 +65,12 @@ class ProcessingWorker(QObject):
     @Slot()
     def run(self) -> None:
         try:
+            configure_logging()
+            logging.getLogger("manguon").info(
+                "Reading input file %s (%d bytes on disk).",
+                self.source,
+                self.source.stat().st_size,
+            )
             payload = self.source.read_bytes()
             report = lambda current, total, message: self.progress.emit(  # noqa: E731
                 current, total, message
@@ -66,6 +81,7 @@ class ProcessingWorker(QObject):
                 results = process_image(payload, self.output, report)
             self.succeeded.emit(results, format_results(results))
         except Exception as exc:
+            logging.getLogger("manguon").exception("Desktop processing failed.")
             self.failed.emit(str(exc))
         finally:
             self.finished.emit()
@@ -399,8 +415,8 @@ class MainWindow(QMainWindow):
             if item.widget() is not None:
                 item.widget().deleteLater()
 
-    def _render_history(self, _query: str = "") -> None:
-        query = self.history_search.text().strip().casefold()
+    def _render_history(self, query_text: str = "") -> None:
+        query = (query_text or self.history_search.text()).strip().casefold()
         self._clear_history_widgets()
         visible = [
             item for item in self.history_entries
@@ -419,7 +435,7 @@ class MainWindow(QMainWindow):
             button.setFlat(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setToolTip("Bấm để chọn lại tệp này")
-            button.clicked.connect(lambda checked=False, entry=item: self._open_history(entry))
+            button.clicked.connect(partial(self._open_history_button, item))
             self.history_layout.addWidget(button)
         if not visible:
             empty = QLabel("Chưa có lịch sử tìm kiếm")
@@ -438,6 +454,10 @@ class MainWindow(QMainWindow):
                 "Tệp không còn tồn tại",
                 f"Không tìm thấy tệp lịch sử:\n{path}",
             )
+
+    def _open_history_button(self, entry: dict[str, object], checked: bool = False) -> None:
+        del checked
+        self._open_history(entry)
 
     def _add_history(self, source: Path, result_count: int) -> None:
         self.history_entries = [
@@ -606,6 +626,7 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    configure_logging()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setFont(QFont("Segoe UI", 10))
@@ -615,4 +636,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

@@ -32,6 +32,11 @@ if ($LASTEXITCODE -ne 0) { throw "Could not upgrade pip." }
     pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10
 if ($LASTEXITCODE -ne 0) { throw "Could not install the application/build dependencies." }
 
+& $VenvPython -m pip uninstall -y opencv-python opencv-contrib-python
+if ($LASTEXITCODE -ne 0) { throw "Could not remove conflicting OpenCV packages." }
+& $VenvPython -m pip install --force-reinstall --no-deps "opencv-python-headless>=4.8,<5"
+if ($LASTEXITCODE -ne 0) { throw "Could not install headless OpenCV." }
+
 Push-Location $ProjectDir
 try {
     $BuildHome = Join-Path $ProjectDir ".build-home"
@@ -58,9 +63,6 @@ try {
         -Destination $RuntimePackages -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $ProjectDir "app.py") -Destination $OutputDir -Force
     Copy-Item -LiteralPath (Join-Path $ProjectDir "manguon.py") -Destination $OutputDir -Force
-    Copy-Item -LiteralPath (Join-Path $ProjectDir "vietnamese_diacritics.py") -Destination $OutputDir -Force
-    Copy-Item -LiteralPath (Join-Path $ProjectDir "models") -Destination $OutputDir -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $ProjectDir "third_party") -Destination $OutputDir -Recurse -Force
 } finally {
     Pop-Location
 }

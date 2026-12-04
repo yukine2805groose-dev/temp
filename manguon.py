@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import io
 import json
+import logging
+import math
+import multiprocessing
 import os
 import re
 import sqlite3
@@ -13,9 +17,28 @@ import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
+from multiprocessing.connection import Connection
+
+try:
+    _native_thread_limit = int(os.environ.get("TIMSACH_NATIVE_THREADS", "2"))
+except ValueError as exc:
+    raise ValueError("TIMSACH_NATIVE_THREADS must be an integer from 1 to 8.") from exc
+if not 1 <= _native_thread_limit <= 8:
+    raise ValueError("TIMSACH_NATIVE_THREADS must be an integer from 1 to 8.")
+
+# Apply thread limits before importing numerical or native ML libraries.
+for _thread_setting in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ[_thread_setting] = str(_native_thread_limit)
 
 import pymupdf
 import numpy as np
@@ -25,11 +48,73 @@ from PIL import Image, ImageOps
 
 
 ProgressCallback = Callable[[int, int, str], None]
+_LOGGER = logging.getLogger(__name__)
 _SEMANTIC_MODEL = None
 _SEMANTIC_MODEL_FAILED = False
+_KEYBERT_MODEL = None
+_KEYBERT_INIT_FAILED = False
+_KEYBERT_INIT_ERROR = ""
 _GOOGLE_SEARCH_LAST_REQUEST_AT = 0.0
 _DEFAULT_GOOGLE_CSE_API_KEY = ""
 _DEFAULT_GOOGLE_CSE_ID = ""
+_LOGGING_CONFIGURED = False
+
+
+def configure_logging() -> None:
+    """Write flushed diagnostic logs to the console and a per-user log file."""
+    global _LOGGING_CONFIGURED
+    if _LOGGING_CONFIGURED:
+        return
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(processName)s %(name)s: %(message)s"
+    )
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setFormatter(formatter)
+        handlers.append(console_handler)
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    log_roots = (
+        [Path(local_app_data) / "TimSachTuAnhBia" / "logs"]
+        if local_app_data
+        else []
+    )
+    log_roots.append(Path(tempfile.gettempdir()) / "TimSachTuAnhBia" / "logs")
+    log_file_error: OSError | None = None
+    for log_root in log_roots:
+        try:
+            log_root.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_root / "manguon.log",
+                maxBytes=2 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            handlers.append(file_handler)
+            log_file_error = None
+            break
+        except OSError as exc:
+            log_file_error = exc
+
+    if not handlers:
+        logging.basicConfig(level=logging.INFO, format=formatter._fmt)
+    else:
+        for handler in handlers:
+            _LOGGER.addHandler(handler)
+        _LOGGER.setLevel(logging.INFO)
+        _LOGGER.propagate = False
+
+    _LOGGING_CONFIGURED = True
+    if log_file_error is not None:
+        _LOGGER.warning("Could not open a log file: %s", log_file_error)
+
+
+def _log_step(message: str, *args: object) -> None:
+    configure_logging()
+    _LOGGER.info(message, *args)
 
 
 def _wait_for_google_search_slot(min_interval: float = 2.0) -> None:
@@ -105,20 +190,18 @@ def _google_search_credentials() -> tuple[str, str]:
         return api_key, engine_id
 _SEARCH_CACHE_PATH: Path | None = None
 _SEARCH_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
-_UNDER_THE_SEA_TEXT_NORMALIZE = None
-_UNDER_THE_SEA_RESTORE_DIACRITICS = None
-_UNDER_THE_SEA_FAILED = False
-_VIETNAMESE_CORRECTOR = None
-_VIETNAMESE_CORRECTOR_FAILED = False
-_VIETNAMESE_CORRECTOR_MODEL = os.environ.get(
-    "TIMSACH_VIETNAMESE_MODEL", "bmd1905/vietnamese-correction"
-)
 _EASYOCR_READER = None
 _EASYOCR_FAILED = False
 _OCR_MIN_CONFIDENCE = 0.42
 _OCR_TARGET_SHORT_EDGE = 1280
 _OCR_MAX_SHORT_EDGE = 1600
 _OCR_MAX_LONG_EDGE = 2400
+_PDF_RENDER_MAX_PIXELS = 12_000_000
+_PDF_RENDER_MAX_SIDE = 4800
+_MAX_SOURCE_IMAGE_PIXELS = 48_000_000
+_GRID_ANALYSIS_MAX_SIDE = 1200
+_MAX_COVERS_PER_PAGE = 6
+_PDF_GC_INTERVAL = 3
 
 
 @dataclass
@@ -179,18 +262,64 @@ class CoverResult:
 
 
 def _prepare_page(page: pymupdf.Page) -> np.ndarray:
-    """Render a PDF page and apply OCR-friendly, edge-preserving enhancement."""
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(2.5, 2.5), alpha=False)
-    image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    return _enhance_for_ocr(np.asarray(image))
+    """Render at OCR resolution while capping source pixels before allocation."""
+    rect = page.rect
+    page_width, page_height = float(rect.width), float(rect.height)
+    if page_width <= 0 or page_height <= 0:
+        raise ValueError("PDF page has invalid dimensions.")
+    scale = min(
+        2.5,
+        _PDF_RENDER_MAX_SIDE / max(page_width, page_height),
+        math.sqrt(_PDF_RENDER_MAX_PIXELS / (page_width * page_height)),
+    )
+    _log_step(
+        "Rendering PDF page at scale %.4f (page size %.0f x %.0f).",
+        scale,
+        page_width,
+        page_height,
+    )
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+    samples = pix.samples
+    raw = np.frombuffer(samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n
+    )
+    if pix.n == 1:
+        raw = raw[:, :, 0]
+    elif pix.n > 3:
+        raw = raw[:, :, :3]
+    try:
+        return _enhance_for_ocr(raw)
+    finally:
+        del raw, samples, pix
 
 
 def _prepare_uploaded_image(image_bytes: bytes) -> np.ndarray:
+    _log_step("Decoding uploaded image (%d bytes).", len(image_bytes))
     try:
-        image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            width, height = image.size
+            if width * height > _MAX_SOURCE_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Image has {width * height:,} pixels; maximum is "
+                    f"{_MAX_SOURCE_IMAGE_PIXELS:,}."
+                )
+            scale = min(
+                1.0,
+                _PDF_RENDER_MAX_SIDE / max(width, height),
+                math.sqrt(_PDF_RENDER_MAX_PIXELS / (width * height)),
+            )
+            if scale < 1.0:
+                image.thumbnail(
+                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            image = image.convert("RGB")
+            return _enhance_for_ocr(np.asarray(image))
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("Khong doc duoc anh. Hay thu file JPG, PNG hoac WEBP khac.") from exc
-    return _enhance_for_ocr(np.asarray(image))
 
 
 def _enhance_for_ocr(image: np.ndarray) -> np.ndarray:
@@ -291,7 +420,17 @@ def _detect_cover_grid(image: np.ndarray) -> tuple[int, int] | None:
     height, width = image.shape[:2]
     if min(height, width) < 200:
         return None
-    gray = cv2.cvtColor(image[..., :3], cv2.COLOR_RGB2GRAY)
+    if max(height, width) > _GRID_ANALYSIS_MAX_SIDE:
+        scale = _GRID_ANALYSIS_MAX_SIDE / max(height, width)
+        analysis_image = cv2.resize(
+            image,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        analysis_image = image
+    height, width = analysis_image.shape[:2]
+    gray = cv2.cvtColor(analysis_image[..., :3], cv2.COLOR_RGB2GRAY)
     edges = cv2.Canny(gray, 60, 160)
     ink_activity = 1.0 - gray.astype(np.float32) / 255.0
     edge_activity = edges.astype(np.float32) / 255.0
@@ -314,7 +453,7 @@ def _detect_cover_grid(image: np.ndarray) -> tuple[int, int] | None:
     candidates: list[tuple[float, int, int]] = []
     for rows in range(1, 4):
         for columns in range(1, 4):
-            if rows * columns < 2:
+            if rows * columns < 2 or rows * columns > _MAX_COVERS_PER_PAGE:
                 continue
             separators = []
             for index in range(1, rows):
@@ -323,7 +462,7 @@ def _detect_cover_grid(image: np.ndarray) -> tuple[int, int] | None:
                 separators.append(_separator_score(vertical_projection, index / columns)[0])
             if not separators:
                 continue
-            clear = sum(ratio < 0.68 for ratio in separators)
+            clear = sum(ratio < 0.55 for ratio in separators)
             if clear != len(separators):
                 continue
 
@@ -335,9 +474,14 @@ def _detect_cover_grid(image: np.ndarray) -> tuple[int, int] | None:
                 for column in range(columns):
                     x0, x1 = round(column * width / columns), round((column + 1) * width / columns)
                     cell_activity.append(float(np.mean(ink_activity[y0:y1, x0:x1])))
-            if sum(activity > 0.045 for activity in cell_activity) < rows * columns - 1:
+            if (
+                min(cell_activity) < 0.012
+                or min(cell_activity) < max(cell_activity) * 0.12
+            ):
                 continue
-            score = sum(1.0 - ratio for ratio in separators) + 0.04 * rows * columns
+            score = sum(1.0 - ratio for ratio in separators) - 0.025 * max(
+                0, rows * columns - 4
+            )
             candidates.append((score, rows, columns))
     if not candidates:
         return None
@@ -351,10 +495,21 @@ def _split_page_covers(
 ) -> list[tuple[int | None, int | None, np.ndarray]]:
     """Split only a page with detected separators; otherwise keep it whole."""
     height, width = image.shape[:2]
-    grid = grid or _detect_cover_grid(image)
+    grid = _detect_cover_grid(image) if grid is None else grid
     if grid is None:
         return [(None, None, np.ascontiguousarray(image))]
     rows, columns = grid
+    if (
+        not isinstance(rows, int)
+        or not isinstance(columns, int)
+        or rows < 1
+        or columns < 1
+        or rows * columns < 2
+        or rows * columns > _MAX_COVERS_PER_PAGE
+        or height // rows < 200
+        or width // columns < 200
+    ):
+        return [(None, None, np.ascontiguousarray(image))]
     covers: list[tuple[int | None, int | None, np.ndarray]] = []
 
     for row in range(rows):
@@ -374,10 +529,13 @@ def _split_page_covers(
 
 
 def _make_ocr():
+    requested_engine = os.environ.get("TIMSACH_OCR_ENGINE", "paddle").strip().casefold()
+    if requested_engine not in {"paddle", "easyocr", "auto"}:
+        raise ValueError("TIMSACH_OCR_ENGINE must be 'paddle', 'easyocr', or 'auto'.")
+    if requested_engine == "easyocr":
+        return None
+    _log_step("Initializing PaddleOCR in the isolated OCR process.")
     try:
-        # On Windows, Paddle and PyTorch ship native DLLs with overlapping
-        # dependencies. Load PyTorch first because KeyBERT uses it later.
-        import torch  # noqa: F401
         from paddleocr import PaddleOCR
     except ImportError as exc:
         raise RuntimeError(
@@ -389,22 +547,220 @@ def _make_ocr():
     return PaddleOCR(lang="vi", use_angle_cls=True, show_log=False)
 
 
-def _make_easyocr():
+def _make_easyocr(force: bool = False):
     """Create EasyOCR lazily so normal PaddleOCR runs do not pay its startup cost."""
     global _EASYOCR_READER, _EASYOCR_FAILED
+    if not force and not _env_enabled("TIMSACH_ENABLE_EASYOCR", default=False):
+        return None
     if _EASYOCR_FAILED:
+        if force:
+            raise RuntimeError("EasyOCR initialization already failed earlier in this run.")
         return None
     if _EASYOCR_READER is not None:
         return _EASYOCR_READER
     try:
+        _log_step("Initializing optional EasyOCR fallback.")
         import easyocr
 
         _EASYOCR_READER = easyocr.Reader(["vi", "en"], gpu=False, verbose=False)
-    except Exception:
-        # EasyOCR is an optional rescue engine. PaddleOCR remains the primary path.
+    except Exception as exc:
         _EASYOCR_FAILED = True
+        if force:
+            raise RuntimeError(
+                f"EasyOCR could not be initialized: {type(exc).__name__}: {exc}"
+            ) from exc
+        _LOGGER.warning("Optional EasyOCR fallback could not be initialized: %s: %s", type(exc).__name__, exc)
         return None
     return _EASYOCR_READER
+
+
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError(f"{name} must be set to true/false, 1/0, yes/no, or on/off.")
+
+
+def _ocr_worker_main(connection: Connection) -> None:
+    """Run Paddle/EasyOCR outside the UI and search process."""
+    configure_logging()
+    ocr = None
+    ocr_initialized = False
+    ocr_initialization_error = ""
+    easyocr_only = False
+    processed_images = 0
+    try:
+        while True:
+            try:
+                command, image = connection.recv()
+            except EOFError:
+                return
+            if command == "close":
+                return
+            if command != "recognize":
+                connection.send(("error", f"Unknown OCR worker command: {command!r}"))
+                continue
+            lines = None
+            try:
+                if not ocr_initialized:
+                    try:
+                        ocr = _make_ocr()
+                    except Exception as paddle_error:
+                        if (
+                            os.environ.get(
+                                "TIMSACH_OCR_ENGINE", "paddle"
+                            ).strip().casefold() == "auto"
+                            and _env_enabled(
+                                "TIMSACH_ENABLE_EASYOCR", default=False
+                            )
+                        ):
+                            _LOGGER.exception(
+                                "PaddleOCR could not initialize; trying EasyOCR."
+                            )
+                            easy_reader = _make_easyocr()
+                            if easy_reader is not None:
+                                easyocr_only = True
+                            else:
+                                ocr_initialization_error = (
+                                    f"PaddleOCR initialization failed "
+                                    f"({type(paddle_error).__name__}: {paddle_error}); "
+                                    "EasyOCR fallback could not be initialized."
+                                )
+                        else:
+                            ocr_initialization_error = (
+                                f"{type(paddle_error).__name__}: {paddle_error}"
+                            )
+                    finally:
+                        ocr_initialized = True
+                if ocr_initialization_error:
+                    raise RuntimeError(
+                        "OCR engine initialization previously failed: "
+                        + ocr_initialization_error
+                    )
+                _log_step("Starting OCR for an image (%d x %d).", image.shape[1], image.shape[0])
+                lines = _ocr_page(ocr, image, force_easy=easyocr_only)
+                connection.send((
+                    "ok",
+                    [(line.text, line.confidence, line.box) for line in lines],
+                ))
+            except Exception as exc:
+                _LOGGER.exception("OCR child failed while recognizing an image.")
+                connection.send(("error", f"{type(exc).__name__}: {exc}"))
+            finally:
+                del image, lines
+                processed_images += 1
+                if processed_images % _PDF_GC_INTERVAL == 0:
+                    gc.collect()
+    except (BrokenPipeError, EOFError, OSError):
+        return
+    finally:
+        connection.close()
+
+
+class OCRWorkerError(RuntimeError):
+    """An OCR child failed or stopped responding."""
+
+
+class _OCRProcessClient:
+    def __init__(self) -> None:
+        try:
+            timeout = float(os.environ.get("TIMSACH_OCR_TIMEOUT_SECONDS", "600"))
+        except ValueError as exc:
+            raise ValueError("TIMSACH_OCR_TIMEOUT_SECONDS must be a positive number.") from exc
+        if timeout <= 0:
+            raise ValueError("TIMSACH_OCR_TIMEOUT_SECONDS must be a positive number.")
+
+        context = multiprocessing.get_context("spawn")
+        self._connection, child_connection = context.Pipe()
+        self._process = context.Process(
+            target=_ocr_worker_main,
+            args=(child_connection,),
+            name="TimSach-OCR",
+            daemon=True,
+        )
+        self._timeout = timeout
+        self._failure: str | None = None
+        self._closed = False
+        try:
+            self._process.start()
+        except Exception as exc:
+            self._connection.close()
+            child_connection.close()
+            raise OCRWorkerError(
+                f"Could not start OCR child process: {type(exc).__name__}: {exc}"
+            ) from exc
+        child_connection.close()
+
+    def __enter__(self) -> _OCRProcessClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _stop(self, force: bool = False) -> None:
+        if self._closed:
+            return
+        try:
+            if self._process.is_alive():
+                if not force:
+                    try:
+                        self._connection.send(("close", None))
+                    except (BrokenPipeError, EOFError, OSError):
+                        force = True
+                    if not force:
+                        self._process.join(timeout=5)
+                if self._process.is_alive():
+                    self._process.terminate()
+                    self._process.join(timeout=5)
+            self._connection.close()
+            if not self._process.is_alive():
+                self._process.close()
+        finally:
+            self._closed = True
+
+    def _fail(self, message: str) -> None:
+        self._failure = message
+        self._stop(force=True)
+        raise OCRWorkerError(message)
+
+    def recognize(self, image: np.ndarray) -> list[OCRLine]:
+        if self._failure:
+            raise OCRWorkerError(self._failure)
+        if self._closed:
+            raise OCRWorkerError("OCR worker is already closed.")
+        try:
+            self._connection.send(("recognize", image))
+        except (BrokenPipeError, EOFError, OSError) as exc:
+            self._fail(f"OCR child process stopped before a request: {exc}")
+
+        deadline = time.monotonic() + self._timeout
+        while not self._connection.poll(0.5):
+            if not self._process.is_alive():
+                self._fail(
+                    f"OCR child process exited unexpectedly (exit code {self._process.exitcode})."
+                )
+            if time.monotonic() >= deadline:
+                self._fail(
+                    f"OCR child did not respond within {self._timeout:g} seconds."
+                )
+        try:
+            status, payload = self._connection.recv()
+        except (BrokenPipeError, EOFError, OSError) as exc:
+            self._fail(f"Could not read the OCR child response: {exc}")
+        if status != "ok":
+            self._fail(f"OCR child error: {payload}")
+        return [
+            OCRLine(text, float(confidence), tuple(tuple(point) for point in box))
+            for text, confidence, box in payload
+        ]
+
+    def close(self) -> None:
+        self._stop()
 
 
 def _read_ocr_result(raw: object) -> list[OCRLine]:
@@ -553,170 +909,6 @@ _PUBLISHER_ALIASES = (
     ("alpha books", "Alpha Books"), ("first news", "First News"),
     ("thai ha books", "Thái Hà Books"),
 )
-_KNOWN_VIETNAMESE_COVER_PHRASES = (
-    ("dac nhan tam", "Đắc Nhân Tâm"),
-    ("cuon sach hay nhat moi thoi dai", "Cuốn sách hay nhất mọi thời đại"),
-    ("nha gia kim", "Nhà giả kim"),
-    ("cho toi xin mot ve di tuoi tho", "Cho tôi xin một vé đi tuổi thơ"),
-    ("cay cam ngot cua toi", "Cây cam ngọt của tôi"),
-    ("tuoi tre dang gia bao nhieu", "Tuổi trẻ đáng giá bao nhiêu"),
-    ("mat biec", "Mắt biếc"),
-    ("muon kiep nhan sinh", "Muôn kiếp nhân sinh"),
-    ("nguoi dua dieu", "Người đua diều"),
-    ("nguyen nhat anh", "Nguyễn Nhật Ánh"),
-    ("nguyen ngoc tu", "Nguyễn Ngọc Tư"),
-    ("to hoai", "Tô Hoài"), ("nam cao", "Nam Cao"),
-    ("nguyen du", "Nguyễn Du"),
-)
-_VIETNAMESE_CONTEXT_WORDS = {
-    "va", "la", "cua", "nhung", "nguoi", "sach", "tac", "gia", "nha",
-    "xuat", "ban", "dich", "gia", "hay", "nhat", "moi", "thoi", "dai",
-    "cho", "toi", "mot", "ve", "di", "tuoi", "tre", "cam", "ngot",
-    "dao", "duc", "hanh", "phuc", "cuoc", "song", "tam", "nhan",
-    "yeu", "viet", "nam", "chung", "lam", "duoc", "hoc", "ha", "noi",
-    "hom", "nay", "troi", "dep", "kinh", "te", "ban", "khong", "anh",
-    "em", "doi", "song", "sinh", "thoi", "dai", "mot", "nhieu",
-}
-_ENGLISH_CONTEXT_WORDS = {
-    "the", "and", "of", "to", "in", "on", "is", "are", "for", "with",
-    "from", "book", "volume", "edition", "story", "war", "art",
-}
-
-
-def _load_vietnamese_normalizers() -> None:
-    global _UNDER_THE_SEA_TEXT_NORMALIZE, _UNDER_THE_SEA_RESTORE_DIACRITICS
-    global _UNDER_THE_SEA_FAILED
-    if _UNDER_THE_SEA_FAILED or _UNDER_THE_SEA_TEXT_NORMALIZE is not None:
-        return
-    try:
-        from underthesea import text_normalize
-
-        _UNDER_THE_SEA_TEXT_NORMALIZE = text_normalize
-        try:
-            from vietnamese_diacritics import restore_diacritics
-
-            _UNDER_THE_SEA_RESTORE_DIACRITICS = restore_diacritics
-        except ImportError:
-            try:
-                from underthesea import restore_diacritics
-
-                _UNDER_THE_SEA_RESTORE_DIACRITICS = restore_diacritics
-            except ImportError:
-                _UNDER_THE_SEA_RESTORE_DIACRITICS = None
-    except Exception:
-        _UNDER_THE_SEA_FAILED = True
-
-
-def _has_vietnamese_diacritics(value: str) -> bool:
-    """Detect existing Vietnamese marks so the correction model does not rewrite them."""
-    decomposed = unicodedata.normalize("NFD", value)
-    return any(
-        unicodedata.category(char) == "Mn" for char in decomposed
-    ) or any(char in value.casefold() for char in "ăâđêôơư")
-
-
-def _load_vietnamese_corrector():
-    """Load a Hugging Face correction model only when an unaccented line needs it."""
-    global _VIETNAMESE_CORRECTOR, _VIETNAMESE_CORRECTOR_FAILED
-    if _VIETNAMESE_CORRECTOR_FAILED or _VIETNAMESE_CORRECTOR_MODEL.casefold() in {"", "off", "none"}:
-        return None
-    if _VIETNAMESE_CORRECTOR is not None:
-        return _VIETNAMESE_CORRECTOR
-    try:
-        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(_VIETNAMESE_CORRECTOR_MODEL)
-        model = AutoModelForSeq2SeqLM.from_pretrained(_VIETNAMESE_CORRECTOR_MODEL)
-        model.eval()
-        _VIETNAMESE_CORRECTOR = (tokenizer, model)
-    except Exception:
-        # The bundled offline restorer remains available when the model cannot load.
-        _VIETNAMESE_CORRECTOR_FAILED = True
-        return None
-    return _VIETNAMESE_CORRECTOR
-
-
-def _restore_with_vietnamese_model(value: str) -> str:
-    corrector = _load_vietnamese_corrector()
-    if corrector is None:
-        return ""
-    tokenizer, model = corrector
-    try:
-        import torch
-
-        encoded = tokenizer(
-            value,
-            return_tensors="pt",
-            truncation=True,
-            max_length=256,
-        )
-        with torch.inference_mode():
-            generated = model.generate(**encoded, max_new_tokens=256, num_beams=4)
-        restored = tokenizer.decode(generated[0], skip_special_tokens=True).strip()
-        if not restored:
-            return ""
-        if value.isupper():
-            restored = restored.upper()
-        elif value[:1].isupper():
-            restored = restored[:1].upper() + restored[1:]
-        return _normalize_ocr_text(restored)
-    except Exception:
-        return ""
-
-
-def _restore_vietnamese_text(value: str) -> str:
-    value = _normalize_ocr_text(value)
-    if not value:
-        return value
-
-    _load_vietnamese_normalizers()
-    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(value)).strip()
-    has_vietnamese_context = bool(set(folded.split()) & _VIETNAMESE_CONTEXT_WORDS)
-    if has_vietnamese_context and not _has_vietnamese_diacritics(value):
-        restored = _restore_with_vietnamese_model(value)
-        if restored:
-            return restored
-    if _UNDER_THE_SEA_TEXT_NORMALIZE is not None and (
-        has_vietnamese_context or "Ð" in value
-        or re.search(r"[a-zA-Z][\u0300-\u036f]", value)
-    ):
-        try:
-            value = _normalize_ocr_text(_UNDER_THE_SEA_TEXT_NORMALIZE(value))
-        except Exception:
-            pass
-
-    folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(value)).strip()
-    # Prefer the local language model for general Vietnamese text. The phrase
-    # table below remains only a fallback for short OCR fragments.
-    if has_vietnamese_context and _UNDER_THE_SEA_RESTORE_DIACRITICS:
-        try:
-            restored = _normalize_ocr_text(_UNDER_THE_SEA_RESTORE_DIACRITICS(value))
-            if value.isupper():
-                restored = restored.upper()
-            if restored:
-                return restored
-        except Exception:
-            pass
-
-    for phrase, restored in _KNOWN_VIETNAMESE_COVER_PHRASES:
-        if fuzz.ratio(folded, phrase) >= 86:
-            return restored
-
-    has_vietnamese_marks = any(
-        unicodedata.category(char) == "Mn" for char in unicodedata.normalize("NFD", value)
-    ) or any(char in value.casefold() for char in "đăâêôơư")
-    words = set(folded.split())
-    has_vietnamese_context = len(words & _VIETNAMESE_CONTEXT_WORDS) >= 2
-    return value
-
-
-def _restore_ocr_lines(lines: list[OCRLine]) -> list[OCRLine]:
-    return [
-        OCRLine(_restore_vietnamese_text(line.text), line.confidence, line.box)
-        for line in lines
-    ]
-
-
 def _publisher_from_line(text: str) -> str:
     normalized = _normalize_ocr_text(text)
     folded = re.sub(r"[^a-z0-9]+", " ", _fold_cover_text(normalized)).strip()
@@ -751,15 +943,14 @@ def _is_edge_line(line: OCRLine, min_top: float, max_bottom: float) -> bool:
 
 
 def _extract_cover_fields(
-    lines: list[OCRLine], restore_vietnamese: bool = True
+    lines: list[OCRLine],
 ) -> tuple[str, str, str]:
     """Extract title, author, and publisher separately using text and geometry."""
     publishers: list[str] = []
     for line in lines:
         publisher = _publisher_from_line(line.text)
-        publisher_value = publisher if restore_vietnamese else line.text
-        if publisher and publisher_value not in publishers:
-            publishers.append(publisher_value)
+        if publisher and line.text not in publishers:
+            publishers.append(line.text)
     publisher = " / ".join(publishers)
     usable = [
         line for line in lines
@@ -866,9 +1057,6 @@ def _extract_cover_fields(
         author_candidates.append((ratio + proximity_bonus + name_bonus + confidence_bonus, line))
 
     author = max(author_candidates, key=lambda pair: pair[0])[1].text if author_candidates else ""
-    if restore_vietnamese:
-        title = _restore_vietnamese_text(title)
-        author = _restore_vietnamese_text(author)
     return title, author, publisher
 
 
@@ -916,38 +1104,61 @@ def _rotate_small_angle(image: np.ndarray, angle: float) -> np.ndarray:
     )
 
 
-def _ocr_page(ocr, image: np.ndarray) -> list[OCRLine]:
-    requested_engine = os.environ.get("TIMSACH_OCR_ENGINE", "auto").casefold()
-    if requested_engine == "easyocr":
+def _ocr_page(
+    ocr, image: np.ndarray, *, force_easy: bool = False
+) -> list[OCRLine]:
+    requested_engine = os.environ.get("TIMSACH_OCR_ENGINE", "paddle").strip().casefold()
+    if requested_engine not in {"paddle", "easyocr", "auto"}:
+        raise ValueError("TIMSACH_OCR_ENGINE must be 'paddle', 'easyocr', or 'auto'.")
+    if requested_engine == "easyocr" or force_easy:
+        easy_reader = _make_easyocr(force=True)
+        try:
+            return _read_easyocr_result(
+                easy_reader.readtext(image, detail=1, paragraph=False)
+            )
+        except Exception as exc:
+            raise RuntimeError(f"EasyOCR failed: {type(exc).__name__}: {exc}") from exc
+
+    try:
+        lines = _read_ocr_result(ocr.ocr(image, cls=True))
+    except Exception as paddle_error:
+        if (
+            requested_engine != "auto"
+            or not _env_enabled("TIMSACH_ENABLE_EASYOCR", default=False)
+        ):
+            raise
+        _LOGGER.exception("PaddleOCR failed; attempting the enabled EasyOCR fallback.")
         easy_reader = _make_easyocr()
-        if easy_reader is not None:
-            try:
-                return _read_easyocr_result(
-                    easy_reader.readtext(image, detail=1, paragraph=False)
-                )
-            except Exception:
-                pass
-
-    lines = _read_ocr_result(ocr.ocr(image, cls=True))
+        if easy_reader is None:
+            raise RuntimeError(
+                f"PaddleOCR failed ({type(paddle_error).__name__}: {paddle_error}); "
+                "EasyOCR fallback could not be initialized."
+            ) from paddle_error
+        try:
+            _log_step("Using EasyOCR after a PaddleOCR inference failure.")
+            return _read_easyocr_result(
+                easy_reader.readtext(image, detail=1, paragraph=False)
+            )
+        except Exception as easy_error:
+            raise RuntimeError(
+                f"PaddleOCR failed ({type(paddle_error).__name__}: {paddle_error}); "
+                f"EasyOCR fallback failed ({type(easy_error).__name__}: {easy_error})."
+            ) from easy_error
     best_count, best_confidence, best_score = _ocr_quality(lines)
-    if best_count < 10 or best_confidence < 0.72:
-        skew = _estimate_skew_angle(image)
-        small_angles = (-skew, skew) if abs(skew) >= 1.0 else (-8.0, 8.0)
-        for angle in small_angles:
-            rotated = _rotate_small_angle(image, angle)
-            candidate_lines = _read_ocr_result(ocr.ocr(rotated, cls=True))
-            candidate_count, candidate_confidence, candidate_score = _ocr_quality(candidate_lines)
-            if candidate_score > best_score:
-                lines = candidate_lines
-                best_count, best_confidence, best_score = (
-                    candidate_count, candidate_confidence, candidate_score
-                )
-            if candidate_count >= 10 and candidate_confidence >= 0.72:
-                break
+    try:
+        max_retries = int(os.environ.get("TIMSACH_OCR_MAX_RETRIES", "2"))
+    except ValueError as exc:
+        raise ValueError("TIMSACH_OCR_MAX_RETRIES must be 0, 1, or 2.") from exc
+    if max_retries not in {0, 1, 2}:
+        raise ValueError("TIMSACH_OCR_MAX_RETRIES must be 0, 1, or 2.")
 
-    if best_count < 10 or best_confidence < 0.72:
-        for turns in (1, 3):
-            rotated = np.ascontiguousarray(np.rot90(image, k=turns))
+    retry_count = 0
+    weak_result = best_count < 3 or best_confidence < 0.50
+    if weak_result and retry_count < max_retries:
+        skew = _estimate_skew_angle(image)
+        if abs(skew) >= 1.0:
+            _log_step("Retrying OCR with a small-angle correction (%.2f degrees).", skew)
+            rotated = _rotate_small_angle(image, -skew)
             candidate_lines = _read_ocr_result(ocr.ocr(rotated, cls=True))
             candidate_count, candidate_confidence, candidate_score = _ocr_quality(candidate_lines)
             if candidate_score > best_score:
@@ -955,51 +1166,91 @@ def _ocr_page(ocr, image: np.ndarray) -> list[OCRLine]:
                 best_count, best_confidence, best_score = (
                     candidate_count, candidate_confidence, candidate_score
                 )
-            if candidate_count >= 10 and candidate_confidence >= 0.72:
-                break
+            retry_count += 1
+            del rotated, candidate_lines
+            weak_result = best_count < 3 or best_confidence < 0.50
+
+    if weak_result and retry_count < max_retries:
+        _log_step("Retrying OCR with a 90-degree rotation.")
+        rotated = np.ascontiguousarray(np.rot90(image, k=1))
+        candidate_lines = _read_ocr_result(ocr.ocr(rotated, cls=True))
+        candidate_count, candidate_confidence, candidate_score = _ocr_quality(candidate_lines)
+        if candidate_score > best_score:
+            lines = candidate_lines
+            best_count, best_confidence, best_score = (
+                candidate_count, candidate_confidence, candidate_score
+            )
+        del rotated, candidate_lines
 
     # EasyOCR is only a rescue path for short/uncertain PaddleOCR reads. This
     # keeps the common path fast while giving artistic Vietnamese text a second
     # detector/recognizer with a different model family.
-    if best_count < 6 or best_confidence < 0.55:
+    if (
+        requested_engine == "auto"
+        and _env_enabled("TIMSACH_ENABLE_EASYOCR", default=False)
+        and (best_count < 6 or best_confidence < 0.55)
+    ):
         easy_reader = _make_easyocr()
         if easy_reader is not None:
             try:
-                easy_lines = _read_easyocr_result(easy_reader.readtext(image, detail=1, paragraph=False))
-                easy_count, easy_confidence, easy_score = _ocr_quality(easy_lines)
+                _log_step("PaddleOCR result is weak; trying EasyOCR fallback.")
+                easy_lines = _read_easyocr_result(
+                    easy_reader.readtext(image, detail=1, paragraph=False)
+                )
+                easy_score = _ocr_quality(easy_lines)[2]
                 if easy_score > best_score:
                     lines = easy_lines
             except Exception:
-                pass
+                _LOGGER.exception("Optional EasyOCR fallback failed; keeping PaddleOCR result.")
     return lines
 
 
-def _extract_keywords(text: str, model=None) -> tuple[list[str], object]:
+def _extract_keywords(text: str) -> tuple[list[str], object | None]:
+    global _KEYBERT_MODEL, _KEYBERT_INIT_FAILED, _KEYBERT_INIT_ERROR
+    if not _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False):
+        return [], _KEYBERT_MODEL
     clean_text = re.sub(r"\s+", " ", text).strip()
     if not clean_text:
-        return [], model
+        return [], _KEYBERT_MODEL
 
-    try:
-        from keybert import KeyBERT
-    except ImportError as exc:
-        raise RuntimeError("Chua cai KeyBERT. Hay lam theo phan cai dat trong README.md.") from exc
-
+    model = _KEYBERT_MODEL
     if model is None:
-        # Multilingual model is selected because the covers contain Vietnamese and English.
-        sentence_model = _get_semantic_model()
-        model = KeyBERT(
-            model=sentence_model or "paraphrase-multilingual-MiniLM-L12-v2"
-        )
+        if _KEYBERT_INIT_FAILED:
+            raise RuntimeError(
+                f"KeyBERT initialization previously failed: {_KEYBERT_INIT_ERROR}"
+            )
+        try:
+            _log_step("Initializing KeyBERT for fallback keyword extraction.")
+            from keybert import KeyBERT
 
-    extracted = model.extract_keywords(
-        clean_text,
-        keyphrase_ngram_range=(2, 5),
-        stop_words=None,
-        top_n=8,
-        use_mmr=True,
-        diversity=0.35,
-    )
-    keywords = [phrase.strip() for phrase, _score in extracted if phrase.strip()]
+            # Use a multilingual model because covers contain Vietnamese and English.
+            sentence_model = _get_semantic_model()
+            model = KeyBERT(
+                model=sentence_model or "paraphrase-multilingual-MiniLM-L12-v2"
+            )
+            _KEYBERT_MODEL = model
+        except Exception as exc:
+            _KEYBERT_INIT_FAILED = True
+            _KEYBERT_INIT_ERROR = f"{type(exc).__name__}: {exc}"
+            _LOGGER.exception("KeyBERT could not be initialized.")
+            raise RuntimeError(
+                f"KeyBERT initialization failed: {_KEYBERT_INIT_ERROR}"
+            ) from exc
+
+    _log_step("Extracting fallback keywords.")
+    try:
+        extracted = model.extract_keywords(
+            clean_text,
+            keyphrase_ngram_range=(2, 5),
+            stop_words=None,
+            top_n=8,
+            use_mmr=True,
+            diversity=0.35,
+        )
+    except Exception:
+        _LOGGER.exception("KeyBERT keyword extraction failed.")
+        raise
+    keywords = [phrase.strip() for phrase, _ in extracted if phrase.strip()]
     return keywords, model
 
 
@@ -1144,20 +1395,6 @@ def _save_search_cache(
             connection.close()
 
 
-def _delete_search_cache(source: str, query: str) -> None:
-    db_path = _search_cache_db_path()
-    if db_path is None:
-        return
-    try:
-        with sqlite3.connect(db_path, timeout=2) as connection:
-            connection.execute(
-                "DELETE FROM search_cache WHERE source = ? AND query = ?",
-                (source, query),
-            )
-    except (OSError, sqlite3.Error):
-        pass
-
-
 def _book_query_term(text: str) -> str:
     folded = _fold_cover_text(text)
     if re.search(
@@ -1169,23 +1406,30 @@ def _book_query_term(text: str) -> str:
 
 def _get_semantic_model():
     global _SEMANTIC_MODEL, _SEMANTIC_MODEL_FAILED
+    if not _env_enabled("TIMSACH_ENABLE_SEMANTIC", default=False):
+        return None
     if _SEMANTIC_MODEL is not None or _SEMANTIC_MODEL_FAILED:
         return _SEMANTIC_MODEL
 
     try:
+        _log_step("Loading optional multilingual semantic model.")
         from sentence_transformers import SentenceTransformer
 
         _SEMANTIC_MODEL = SentenceTransformer("paraphrase-multilingual-MiniLM-L12-v2")
-    except Exception:
-        # Keep book search working with fuzzy scores if model loading is unavailable.
+    except Exception as exc:
         _SEMANTIC_MODEL_FAILED = True
+        _LOGGER.warning("Semantic model could not be loaded: %s: %s", type(exc).__name__, exc)
     return _SEMANTIC_MODEL
 
 
 def _semantic_similarity_scores(
     cover_text: str, results: list[dict[str, str]]
 ) -> list[float]:
-    if not results or not cover_text.strip():
+    if (
+        not results
+        or not cover_text.strip()
+        or not _env_enabled("TIMSACH_ENABLE_SEMANTIC", default=False)
+    ):
         return [0.0] * len(results)
 
     model = _get_semantic_model()
@@ -1197,6 +1441,7 @@ def _semantic_similarity_scores(
         for item in results
     ]
     try:
+        _log_step("Scoring search results with semantic similarity.")
         embeddings = model.encode(
             [cover_text, *candidates],
             convert_to_numpy=True,
@@ -1205,7 +1450,8 @@ def _semantic_similarity_scores(
         )
         similarities = np.asarray(embeddings[1:]) @ np.asarray(embeddings[0])
         return [float(score) for score in similarities]
-    except Exception:
+    except Exception as exc:
+        _LOGGER.warning("Semantic scoring failed; using fuzzy ranking: %s: %s", type(exc).__name__, exc)
         return [0.0] * len(results)
 
 
@@ -1338,7 +1584,7 @@ def _fuzzy_score(left: str, right: str) -> float:
 
 def _select_search_result(
     results: list[dict[str, str]], keywords: list[str], title: str, author: str,
-    cover_text: str, _query_tier: int,
+    cover_text: str, _: int,
 ) -> dict[str, str] | None:
     if not results:
         return None
@@ -1360,7 +1606,7 @@ def _select_search_result(
 
     # Use semantics on ambiguous title matches or when title looks right but
     # the expected author is missing from the result text.
-    use_semantic = any(
+    use_semantic = _env_enabled("TIMSACH_ENABLE_SEMANTIC", default=False) and any(
         0.35 <= title_score <= 0.65 or (author and author_score < 0.28 and title_score >= 0.65)
         for title_score, author_score in fuzzy_rows
     )
@@ -1460,7 +1706,7 @@ def _correct_fields_from_search(
     if not candidates:
         return title, author, publisher
 
-    _combined, title_score, best = max(candidates, key=lambda value: (value[0], value[1]))
+    _, title_score, best = max(candidates, key=lambda value: (value[0], value[1]))
     canonical_title = best.get("canonical_title", "").strip()
     canonical_author = best.get("canonical_author", "").strip()
     corrected_title = canonical_title if title_score >= 0.68 else title
@@ -1589,6 +1835,11 @@ def _search_best_link(
                     from_cache = cached_results is not None
                     tier_results = cached_results or []
                     if not from_cache:
+                        _log_step(
+                            "Searching %s for: %s",
+                            source,
+                            provider_query[:180],
+                        )
                         if source == "Google Books":
                             network_requested = True
                             params = {"q": provider_query, "maxResults": 5, "printType": "books"}
@@ -1744,19 +1995,19 @@ def _search_best_link(
                 return winner
         return None
 
-    winner = run_queries(exact_queries)
+    run_queries(exact_queries)
 
     # First loosen the query without adding KeyBERT terms or Boolean operators.
     simple_terms = [term for term in (title, author) if term.strip()]
     if simple_terms and len(found_results) < 10:
         simple_terms.append("sách" if _book_query_term(text) != "book" else "book")
         simple_query = " ".join(simple_terms)
-        winner = run_queries([(4, simple_query)])
+        run_queries([(4, simple_query)])
 
     # Retry with only the title if OCR got the author wrong or query terms
     # from the cover make the search too restrictive.
     if title and len(found_results) < 10:
-        winner = run_queries([(4, variant) for variant in _text_variants(title)])
+        run_queries([(4, variant) for variant in _text_variants(title)])
 
     if keyword_callback is not None and not keywords:
         try:
@@ -1768,8 +2019,8 @@ def _search_best_link(
     fallback_terms = _fallback_query_terms(keywords, title, author, publisher)
     if fallback_terms and len(found_results) < 10:
         fallback_query = " ".join([*fallback_terms, _book_query_term(text)])
-        if not any(query == fallback_query for _tier, query in exact_queries):
-            winner = run_queries([(5, fallback_query)])
+        if not any(query == fallback_query for _, query in exact_queries):
+            run_queries([(5, fallback_query)])
 
     if found_results:
         ranked_results = grouped_results()
@@ -1792,21 +2043,6 @@ def _search_best_link(
     return "", no_links_note, [], network_requested
 
 
-def _normalized_terms(value: str) -> set[str]:
-    # NFD does not decompose Vietnamese đ/Đ, so normalize it explicitly.
-    value = value.replace("đ", "d").replace("Đ", "D")
-    ascii_text = "".join(
-        char for char in unicodedata.normalize("NFD", value.casefold())
-        if unicodedata.category(char) != "Mn"
-    )
-    stop_words = {
-        "the", "and", "for", "with", "from", "this", "that", "book", "books",
-        "cua", "va", "la", "nhung", "mot", "cho", "trong", "ve", "sach",
-    }
-    return {
-        token for token in re.findall(r"[a-z0-9]+", ascii_text)
-        if len(token) > 1 and token not in stop_words
-    }
 
 
 def process_pdf(
@@ -1818,21 +2054,30 @@ def process_pdf(
     if not pdf_bytes:
         raise ValueError("File PDF dang rong.")
 
+    _log_step("Opening PDF document (%d bytes).", len(pdf_bytes))
     try:
         document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
         raise ValueError("Khong mo duoc PDF. Hay kiem tra file co bi hong khong.") from exc
 
-    keyword_model = None
     results: list[CoverResult] = []
+    ocr_worker: _OCRProcessClient | None = None
+    ocr_failure = ""
+    ocr_worker_recovery_attempted = False
 
     try:
         if document.page_count == 0:
             raise ValueError("PDF khong co trang nao.")
 
-        ocr = _make_ocr()
+        try:
+            _log_step("Starting isolated OCR child process.")
+            ocr_worker = _OCRProcessClient()
+        except OCRWorkerError as exc:
+            ocr_failure = str(exc)
+            _LOGGER.error("OCR worker startup failed: %s", ocr_failure)
         total = document.page_count
         for page_number, page in enumerate(document, start=1):
+            _log_step("Preparing PDF page %d of %d.", page_number, total)
             page_image = _prepare_page(page)
             detected_grid = _detect_cover_grid(page_image)
             covers = (
@@ -1840,7 +2085,13 @@ def process_pdf(
                 if detected_grid is not None
                 else [(None, None, np.ascontiguousarray(page_image))]
             )
-            for row, column, cover_image in covers:
+            _log_step(
+                "Page %d produced %d cover candidate(s).",
+                page_number,
+                len(covers),
+            )
+            while covers:
+                row, column, cover_image = covers.pop(0)
                 cover_number = len(results) + 1
                 if progress_callback:
                     progress_total = max(total, cover_number)
@@ -1854,50 +2105,109 @@ def process_pdf(
                         progress_total,
                         f"Bia {cover_number}/{progress_total} ({location}): OCR va tim kiem",
                     )
-                ocr_lines = _ocr_page(ocr, cover_image)
+                if ocr_failure:
+                    ocr_lines = []
+                else:
+                    try:
+                        assert ocr_worker is not None
+                        _log_step(
+                            "Sending cover %d on page %d to the OCR child.",
+                            cover_number,
+                            page_number,
+                        )
+                        ocr_lines = ocr_worker.recognize(cover_image)
+                    except OCRWorkerError as exc:
+                        if ocr_worker_recovery_attempted:
+                            ocr_failure = f"OCR worker failed after recovery: {exc}"
+                            _LOGGER.error(
+                                "OCR worker failed after its one recovery attempt: %s",
+                                exc,
+                            )
+                            ocr_lines = []
+                        else:
+                            ocr_worker_recovery_attempted = True
+                            _log_step(
+                                "OCR worker failed on cover %d (page %d); attempting one restart: %s",
+                                cover_number,
+                                page_number,
+                                exc,
+                            )
+                            if ocr_worker is not None:
+                                try:
+                                    ocr_worker.close()
+                                except Exception:
+                                    _LOGGER.exception(
+                                        "Could not close the failed OCR worker before recovery."
+                                    )
+                            ocr_worker = None
+                            try:
+                                ocr_worker = _OCRProcessClient()
+                                _log_step(
+                                    "OCR worker restarted; retrying cover %d on page %d.",
+                                    cover_number,
+                                    page_number,
+                                )
+                                ocr_lines = ocr_worker.recognize(cover_image)
+                            except OCRWorkerError as recovery_exc:
+                                ocr_failure = (
+                                    f"Initial OCR worker failure: {exc}; "
+                                    f"recovery failed: {recovery_exc}"
+                                )
+                                _LOGGER.error("OCR worker recovery failed: %s", ocr_failure)
+                                ocr_lines = []
                 raw_text = _lines_to_text(ocr_lines)
-                title_raw, author_raw, publisher_raw = _extract_cover_fields(
-                    ocr_lines, restore_vietnamese=False
-                )
-                restored_lines = _restore_ocr_lines(ocr_lines)
-                text = _lines_to_text(restored_lines)
-                title, author, publisher = _extract_cover_fields(restored_lines)
+                title_raw, author_raw, publisher_raw = _extract_cover_fields(ocr_lines)
+                text = _lines_to_text(ocr_lines)
+                title, author, publisher = _extract_cover_fields(ocr_lines)
                 network_requested = False
 
                 if text.strip():
                     keyword_error = ""
                     keywords = []
                     keywords_ready = False
+                    keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False)
 
                     def ensure_keywords() -> list[str]:
-                        nonlocal keyword_model, keywords, keyword_error, keywords_ready
+                        nonlocal keywords, keyword_error, keywords_ready
                         if not keywords_ready:
                             keywords_ready = True
                             try:
-                                keywords, keyword_model = _extract_keywords(text, keyword_model)
+                                keywords, _ = _extract_keywords(text)
                             except Exception as exc:
                                 keywords = []
                                 keyword_error = (
                                     f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
                                 )
+                                _LOGGER.exception("KeyBERT fallback extraction failed.")
                         return keywords
 
                     # Short/missing titles need keywords immediately; otherwise defer
                     # KeyBERT until both exact-query tiers fail.
-                    if not title or len(title.strip()) < 6:
+                    if keybert_enabled and (not title or len(title.strip()) < 6):
                         ensure_keywords()
+                    _log_step("Searching for book match for cover %d.", cover_number)
                     link, search_info, search_results, network_requested = _search_best_link(
-                        keywords, text, title, author, ensure_keywords, publisher
+                        keywords,
+                        text,
+                        title,
+                        author,
+                        ensure_keywords if keybert_enabled else None,
+                        publisher,
                     )
                     title, author, publisher = _correct_fields_from_search(
                         title, author, publisher, search_results
                     )
                     note = "" if link else search_info
-                    if not link and keyword_error:
+                    if keyword_error:
                         note = f"{note} | {keyword_error}" if note else keyword_error
                 else:
                     keywords, link, search_results = [], "", []
-                    note = "OCR khong nhan ra chu tren bia nay."
+                    note = (
+                        f"OCR worker failed; this and remaining covers were not OCR-processed: "
+                        f"{ocr_failure}"
+                        if ocr_failure
+                        else "OCR khong nhan ra chu tren bia nay."
+                    )
 
                 results.append(CoverResult(
                     cover_number=cover_number,
@@ -1921,10 +2231,18 @@ def process_pdf(
                 # Space out searches to reduce rate limiting by the provider.
                 if network_requested and cover_number < total:
                     time.sleep(1)
+                del cover_image, ocr_lines
+
+            del page_image, detected_grid, covers
+            if page_number % _PDF_GC_INTERVAL == 0 or page_number == total:
+                gc.collect()
 
     finally:
+        if ocr_worker is not None:
+            ocr_worker.close()
         document.close()
 
+    _log_step("Writing PDF processing results to %s.", output_path)
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(format_results(results), encoding="utf-8")
@@ -1940,46 +2258,53 @@ def process_image(
     if not image_bytes:
         raise ValueError("File anh dang rong.")
 
+    _log_step("Starting processing for uploaded image.")
     image = _prepare_uploaded_image(image_bytes)
     if progress_callback:
         progress_callback(1, 1, "Anh 1/1: OCR va tim kiem")
 
-    ocr = _make_ocr()
-    ocr_lines = _ocr_page(ocr, image)
+    _log_step("Starting isolated OCR child process for uploaded image.")
+    with _OCRProcessClient() as ocr_worker:
+        ocr_lines = ocr_worker.recognize(image)
+    del image
     raw_text = _lines_to_text(ocr_lines)
-    title_raw, author_raw, publisher_raw = _extract_cover_fields(
-        ocr_lines, restore_vietnamese=False
-    )
-    restored_lines = _restore_ocr_lines(ocr_lines)
-    text = _lines_to_text(restored_lines)
-    title, author, publisher = _extract_cover_fields(restored_lines)
+    title_raw, author_raw, publisher_raw = _extract_cover_fields(ocr_lines)
+    text = _lines_to_text(ocr_lines)
+    title, author, publisher = _extract_cover_fields(ocr_lines)
     if text.strip():
         keyword_error = ""
         keywords: list[str] = []
         keywords_ready = False
-        keyword_model = None
+        keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False)
 
         def ensure_keywords() -> list[str]:
-            nonlocal keyword_model, keywords, keyword_error, keywords_ready
+            nonlocal keywords, keyword_error, keywords_ready
             if not keywords_ready:
                 keywords_ready = True
                 try:
-                    keywords, keyword_model = _extract_keywords(text, keyword_model)
+                    keywords, _ = _extract_keywords(text)
                 except Exception as exc:
                     keywords = []
                     keyword_error = f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
+                    _LOGGER.exception("KeyBERT fallback extraction failed.")
             return keywords
 
-        if not title or len(title.strip()) < 6:
+        if keybert_enabled and (not title or len(title.strip()) < 6):
             ensure_keywords()
-        link, search_info, search_results, _network_requested = _search_best_link(
-            keywords, text, title, author, ensure_keywords, publisher
+        _log_step("Searching for book match for uploaded image.")
+        link, search_info, search_results, _ = _search_best_link(
+            keywords,
+            text,
+            title,
+            author,
+            ensure_keywords if keybert_enabled else None,
+            publisher,
         )
         title, author, publisher = _correct_fields_from_search(
             title, author, publisher, search_results
         )
         note = "" if link else search_info
-        if not link and keyword_error:
+        if keyword_error:
             note = f"{note} | {keyword_error}" if note else keyword_error
     else:
         keywords, link, search_results = [], "", []
@@ -2004,6 +2329,7 @@ def process_image(
         author_raw=author_raw,
         publisher_raw=publisher_raw,
     )]
+    _log_step("Writing image processing results to %s.", output_path)
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(format_results(results), encoding="utf-8")
@@ -2061,6 +2387,12 @@ def format_results(results: list[CoverResult]) -> str:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    configure_logging()
+
     parser = argparse.ArgumentParser(description="Tim link sach tu cac bia trong PDF.")
     parser.add_argument("pdf", nargs="?", default="anh.pdf", help="Duong dan PDF (mac dinh: anh.pdf)")
     parser.add_argument("--output", default="ket_qua.txt", help="File ket qua (mac dinh: ket_qua.txt)")
@@ -2068,23 +2400,32 @@ def main() -> int:
 
     source = Path(args.pdf)
     if not source.is_file():
-        print(f"Khong tim thay file: {source}", file=sys.stderr)
+        print(f"Khong tim thay file: {source}", file=sys.stderr, flush=True)
         return 2
 
     try:
+        _log_step("Reading PDF input file %s.", source)
+        pdf_bytes = source.read_bytes()
         results = process_pdf(
-            source.read_bytes(),
+            pdf_bytes,
             args.output,
-            lambda current, total, message: print(f"[{current}/{total}] {message}"),
+            lambda current, total, message: print(
+                f"[{current}/{total}] {message}", flush=True
+            ),
         )
     except Exception as exc:
-        print(f"Loi: {exc}", file=sys.stderr)
+        _LOGGER.exception("PDF processing failed.")
+        print(f"Loi: {exc}", file=sys.stderr, flush=True)
         return 1
 
     found = sum(bool(item.link) for item in results)
-    print(f"Hoan tat: tim duoc {found}/{len(results)} link. Ket qua: {args.output}")
+    print(
+        f"Hoan tat: tim duoc {found}/{len(results)} link. Ket qua: {args.output}",
+        flush=True,
+    )
     return 0
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())
