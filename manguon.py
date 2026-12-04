@@ -10,6 +10,7 @@ import logging
 import math
 import multiprocessing
 import os
+import random
 import re
 import sqlite3
 import sys
@@ -20,7 +21,7 @@ from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
 from multiprocessing.connection import Connection
 
 try:
@@ -55,9 +56,14 @@ _KEYBERT_MODEL = None
 _KEYBERT_INIT_FAILED = False
 _KEYBERT_INIT_ERROR = ""
 _LOGGING_CONFIGURED = False
-_TARGET_CANDIDATE_POOL = 18
-_TOP_LINKS_LIMIT = 5
-_SOURCE_FAILURE_STREAK_LIMIT = 2
+_TARGET_CANDIDATE_POOL = 20
+_TOP_LINKS_LIMIT = 10
+_SOURCE_FAILURE_STREAK_LIMIT = 3
+_SEARCH_MAX_REQUESTS = 10
+_SEARCH_TIME_BUDGET_SECONDS = 45
+_SEARCH_BREAKER_COOLDOWN_SECONDS = 120
+_SEARCH_BREAKERS: dict[str, tuple[int, float, str]] = {}
+_SEARCH_RETRY_AFTER: dict[str, float] = {}
 
 
 def configure_logging() -> None:
@@ -183,7 +189,7 @@ def _simplify_search_query(query: str) -> str:
     simplified = re.sub(r"\b(?:OR|AND|NOT)\b", " ", simplified, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", simplified).strip()
 _SEARCH_CACHE_PATH: Path | None = None
-_SEARCH_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
+_SEARCH_CACHE_TTL_SECONDS = 30 * 60
 _EASYOCR_READER = None
 _EASYOCR_FAILED = False
 _OCR_MIN_CONFIDENCE = 0.42
@@ -1886,6 +1892,7 @@ def _search_cache_db_path() -> Path | None:
             db_path = root / "search_cache.sqlite3"
             connection = sqlite3.connect(db_path, timeout=2)
             try:
+                connection.execute("PRAGMA journal_mode = WAL")
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS search_cache (
                         source TEXT NOT NULL,
@@ -1930,7 +1937,7 @@ def _load_search_cache(source: str, query: str) -> list[dict[str, str]] | None:
             connection.commit()
             return None
 
-        if not isinstance(cached, list) or not cached:
+        if not isinstance(cached, list):
             connection.execute(
                 "DELETE FROM search_cache WHERE source = ? AND query = ?",
                 (source, query),
@@ -1944,7 +1951,7 @@ def _load_search_cache(source: str, query: str) -> list[dict[str, str]] | None:
             and urlparse(str(item.get("href", ""))).scheme in {"http", "https"}
             and urlparse(str(item.get("href", ""))).hostname
         ]
-        return valid or None
+        return valid if not cached or valid else None
     except (OSError, sqlite3.Error, json.JSONDecodeError, TypeError):
         return None
     finally:
@@ -1955,8 +1962,6 @@ def _load_search_cache(source: str, query: str) -> list[dict[str, str]] | None:
 def _save_search_cache(
     source: str, query: str, results: list[dict[str, str]]
 ) -> None:
-    if not results:
-        return
     db_path = _search_cache_db_path()
     if db_path is None:
         return
@@ -1988,6 +1993,112 @@ def _save_search_cache(
     finally:
         if connection is not None:
             connection.close()
+
+
+def _clean_search_field(value: str) -> str:
+        """Drop common OCR cover slogans and suspicious unspaced OCR fragments."""
+        slogan_patterns = (
+            r"\bcuon sach hay nhat moi thoi dai\b",
+            r"\bdua ban den thanh cong\b",
+            r"\bau ban den thanh cong\b",
+            r"\bcuon sach ban chay nhat\b",
+        )
+        folded = _fold_cover_text(value)
+        for pattern in slogan_patterns:
+            folded = re.sub(pattern, " ", folded, flags=re.IGNORECASE)
+        words = re.sub(r"\s+", " ", value).strip().split()
+        if _fold_cover_text(value) != folded:
+            # A slogan was removed; folded words ensure accented slogan variants
+            # are removed consistently, even when OCR mixed accents.
+            words = re.sub(r"\s+", " ", folded).strip().split()
+        safe_words = [
+            word for word in words
+            if not (len(word) > 13 and word.isalpha())
+        ]
+        return " ".join(safe_words).strip()
+
+
+def _canonical_result_url(url: str) -> str:
+        """Normalize tracking variants so a result URL is counted only once."""
+        if not _is_valid_result_url(url):
+            return ""
+        parsed = urlparse(url.strip())
+        try:
+            port = f":{parsed.port}" if parsed.port else ""
+        except ValueError:
+            return ""
+        host = (parsed.hostname or "").casefold().removeprefix("www.").removeprefix("m.")
+        path = parsed.path.rstrip("/") or ""
+        tracking_names = {"gclid", "fbclid", "ref", "source"}
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not key.casefold().startswith("utm_")
+            and key.casefold() not in tracking_names
+        ]
+        return urlunparse((
+            parsed.scheme.casefold(),
+            host + port,
+            path,
+            "",
+            urlencode(sorted(query)),
+            "",
+        ))
+
+
+def _fallback_search_links(title: str) -> list[dict[str, str]]:
+        query = _clean_search_field(title) or "sách"
+        encoded = quote_plus(query)
+        return [
+            {
+                "title": f"Tìm “{query}” trên {label}",
+                "href": href,
+                "body": "Link tìm sẵn; mở trang để xem kết quả phù hợp.",
+                "source": "Link tìm sẵn",
+                "query": query,
+                "query_group": "search_fallback",
+                "link_category": "search_fallback",
+                "final_score": "0.00",
+            }
+            for label, href in (
+                ("Fahasa", f"https://www.fahasa.com/catalogsearch/result/?q={encoded}"),
+                ("Tiki", f"https://tiki.vn/search?q={encoded}"),
+                ("Google", f"https://www.google.com/search?q={encoded}"),
+                ("Facebook", f"https://www.facebook.com/search/top/?q={encoded}"),
+            )
+        ]
+
+
+def _search_breaker_remaining(source: str) -> float:
+        _, opened_until, _ = _SEARCH_BREAKERS.get(source, (0, 0.0, ""))
+        if opened_until <= time.monotonic():
+            return 0.0
+        return opened_until - time.monotonic()
+
+
+def _record_search_success(source: str) -> None:
+        _SEARCH_BREAKERS.pop(source, None)
+        _SEARCH_RETRY_AFTER.pop(source, None)
+
+
+def _search_retry_remaining(source: str) -> float:
+        return max(0.0, _SEARCH_RETRY_AFTER.get(source, 0.0) - time.monotonic())
+
+
+def _record_search_failure(source: str, reason: str) -> float:
+        failures, opened_until, _ = _SEARCH_BREAKERS.get(
+            source, (0, 0.0, "")
+        )
+        if opened_until > time.monotonic():
+            return opened_until - time.monotonic()
+        failures += 1
+        if failures >= _SOURCE_FAILURE_STREAK_LIMIT:
+            opened_until = time.monotonic() + _SEARCH_BREAKER_COOLDOWN_SECONDS
+            failures = 0
+        else:
+            opened_until = 0.0
+        _SEARCH_BREAKERS[source] = (failures, opened_until, reason)
+        return max(0.0, opened_until - time.monotonic())
 
 
 def _book_query_term(text: str) -> str:
@@ -2064,8 +2175,10 @@ def _link_category(item: dict[str, str]) -> tuple[str, float]:
         "waka.vn", "fonos.vn", "miki.vn", "books.google.com", "archive.org",
         "gutenberg.org", "openlibrary.org",
     )
-    if domain_matches(ebook_domains) or "sachvui" in host or "dtv-ebook" in host:
-        return "ebook", 0.40
+    if domain_matches(ebook_domains) and re.search(r"/search(?:/|$)", urlparse(url).path):
+        return "other", 0.0
+    if domain_matches(ebook_domains):
+        return "ebook", 1.0
 
     bookstore_domains = (
         "fahasa.com", "tiki.vn", "nhasachphuongnam.com", "vinabook.com",
@@ -2073,35 +2186,48 @@ def _link_category(item: dict[str, str]) -> tuple[str, float]:
     )
     is_publisher_domain = bool(re.search(r"(?:^|\.)nxb[a-z0-9-]*\.[a-z.]", host))
     if is_publisher_domain or domain_matches(bookstore_domains):
-        return "sales", 0.25
+        return "sales", 0.85
     # Marketplace results are only classified as book sales when their title
     # identifies books or a publisher; the domain alone is too broad.
     book_terms = r"\b(sach|ebook|nxb|nha xuat ban|book|books|novel)\b"
     if domain_matches(("shopee.vn",)) and re.search(book_terms, title):
-        return "sales", 0.25
+        return "sales", 0.85
+
+    social_domains = (
+        "facebook.com", "fb.com", "threads.net", "reddit.com", "tiktok.com",
+        "instagram.com", "youtube.com", "youtu.be",
+    )
+    review_terms = (
+        r"\b(review|danh gia|cam nhan|nhan xet|sau khi doc|feedback|tom tat)\b"
+    )
+    if domain_matches(social_domains) and (
+        re.search(review_terms, title + " " + body)
+        or item.get("query_group") == "social"
+    ):
+        return "social_feedback", 0.8
 
     review_domains = ("goodreads.com", "spiderum.com", "tramdoc.vn", "reviewsach.net")
     if domain_matches(review_domains):
-        return "review", 0.12
+        return "review", 0.6
     is_video_review = bool(re.search(r"\b(review sach|tom tat sach)\b", title))
     if domain_matches(("youtube.com", "youtu.be")) and is_video_review:
-        return "review", 0.12
+        return "review", 0.6
 
     # Use titles as the main textual signal. Snippets are weaker and only
     # consulted for specific book-related phrases, never a bare generic word.
     if re.search(r"\b(ebook|e book|epub|pdf|doc sach online|doc sach truc tuyen|sach dien tu)\b", title):
-        return "ebook", 0.40
+        return "ebook", 1.0
     if re.search(r"\b(review sach|tom tat sach|danh gia sach|cam nhan ve sach|nhan xet sach|book review|reader review)\b", title):
-        return "review", 0.12
+        return "review", 0.6
     if re.search(r"\b(mua sach|nha sach|dat mua sach|nxb|nha xuat ban|bookstore)\b", title):
-        return "sales", 0.25
+        return "sales", 0.85
 
     if re.search(r"\b(ebook|e book|epub|pdf|doc sach online|doc sach truc tuyen|sach dien tu)\b", body):
-        return "ebook", 0.40
+        return "ebook", 1.0
     if re.search(r"\b(review sach|tom tat sach|danh gia sach|cam nhan ve sach|nhan xet sach|book review)\b", body):
-        return "review", 0.12
+        return "review", 0.6
     if re.search(r"\b(mua sach|nha sach|dat mua sach|gia ban sach|bookstore)\b", body):
-        return "sales", 0.25
+        return "sales", 0.85
 
     return "other", 0.0
 
@@ -2129,34 +2255,90 @@ def _rank_grouped_search_results(
         if item.get("relevance_gate") == "pass"
         and _is_valid_result_url(item.get("href", ""))
     ]
-    has_non_social_option = any(
-        not _is_social_url(item.get("href", ""), item.get("title", ""))
-        for item in eligible
-    )
     for item in eligible:
-        category = item.get("link_category", "other")
-        social_penalty = (
-            -0.10
-            if has_non_social_option
-            and _is_social_url(item.get("href", ""), item.get("title", ""))
-            else 0.0
+        category, _ = _link_category(item)
+        host = (urlparse(item.get("href", "")).hostname or "").casefold()
+        book_score = float(item.get("book_match_score", "0"))
+        kind_score = {
+            "ebook": 1.0,
+            "sales": 0.85,
+            "social_feedback": 0.8,
+            "review": 0.6,
+        }.get(category, 0.0)
+        trusted_domains = (
+            "waka.vn", "fonos.vn", "books.google.com", "fahasa.com", "tiki.vn",
+            "goodreads.com", "openlibrary.org", "nxbtre.com.vn",
+            "nxbkimdong.com.vn", "nhanam.vn",
         )
-        item["category_priority_score"] = (
-            f"{float(item.get('category_priority_score', '0')) + social_penalty:.2f}"
+        trust_score = 1.0 if any(
+            host == domain or host.endswith("." + domain)
+            for domain in trusted_domains
+        ) else 0.0
+        evidence_terms = (
+            "review", "đánh giá", "danh gia", "cảm nhận", "cam nhan", "giá",
+            "gia ban", "đọc online", "doc online", "ebook", "epub", "pdf",
         )
-        item["final_score"] = (
-            f"{float(item.get('book_match_score', '0')) + float(item['category_priority_score']):.3f}"
+        evidence = f"{item.get('title', '')} {item.get('body', '')}".casefold()
+        evidence_score = 1.0 if any(term in evidence for term in evidence_terms) else 0.0
+        path = urlparse(item.get("href", "")).path.casefold().strip("/")
+        is_listing = (
+            not path
+            or path in {"search", "books", "category", "categories", "catalog"}
+            or path.startswith(("search/", "category/", "categories/"))
+            or bool(re.search(
+                r"(?:^|/)(?:search|searching|result|results|category|categories|catalog)(?:/|$)",
+                path,
+            ))
+        )
+        page_penalty = 15.0 if is_listing else 0.0
+        final_score = (
+            50.0 * book_score
+            + 30.0 * kind_score
+            + 10.0 * trust_score
+            + 10.0 * evidence_score
+            - page_penalty
         )
         item["link_category"] = category
+        item["category_priority_score"] = f"{30.0 * kind_score:.2f}"
+        item["domain_trust_score"] = f"{10.0 * trust_score:.2f}"
+        item["snippet_evidence_score"] = f"{10.0 * evidence_score:.2f}"
+        item["page_penalty"] = f"{page_penalty:.2f}"
+        item["final_score"] = f"{final_score:.2f}"
 
     ordered = sorted(
         eligible,
-        key=lambda item: (
-            float(item.get("final_score", "0")),
-            float(item.get("book_match_score", "0")),
-        ),
+        key=lambda item: float(item.get("final_score", "0")),
         reverse=True,
-    )[:_TOP_LINKS_LIMIT]
+    )
+    selected: list[dict[str, str]] = []
+    domain_counts: dict[str, int] = {}
+    quotas = (("ebook", 3), ("sales", 3), ("social_feedback", 2))
+    for category, quota in quotas:
+        for item in ordered:
+            if len(selected) >= _TOP_LINKS_LIMIT:
+                break
+            if item.get("link_category") != category or item in selected:
+                continue
+            host = (urlparse(item.get("href", "")).hostname or "").casefold()
+            domain = ".".join(host.split(".")[-2:])
+            if domain_counts.get(domain, 0) >= 2:
+                continue
+            selected.append(item)
+            domain_counts[domain] = domain_counts.get(domain, 0) + 1
+            if sum(candidate.get("link_category") == category for candidate in selected) >= quota:
+                break
+    for item in ordered:
+        if len(selected) >= _TOP_LINKS_LIMIT:
+            break
+        if item in selected:
+            continue
+        host = (urlparse(item.get("href", "")).hostname or "").casefold()
+        domain = ".".join(host.split(".")[-2:])
+        if domain_counts.get(domain, 0) >= 2:
+            continue
+        selected.append(item)
+        domain_counts[domain] = domain_counts.get(domain, 0) + 1
+    ordered = selected
     for rank, item in enumerate(ordered, start=1):
         item["group_rank"] = str(rank)
     return ordered
@@ -2170,18 +2352,6 @@ def _is_valid_result_url(url: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
-
-
-def _is_social_url(url: str, title: str = "") -> bool:
-    host = (urlparse(url).hostname or "").casefold().removeprefix("www.")
-    if host == "youtube.com" or host.endswith(".youtube.com") or host in {"youtu.be", "www.youtu.be"}:
-        title_text = _fold_cover_text(title)
-        if re.search(r"\b(review sach|tom tat sach)\b", title_text):
-            return False
-        return True
-    return any(host == domain or host.endswith("." + domain) for domain in (
-        "tiktok.com", "pinterest.com",
-    ))
 
 
 def _fuzzy_score(left: str, right: str) -> float:
@@ -2267,11 +2437,20 @@ def _select_search_result(
             score_weight += 0.10
         book_match_score = weighted_score / score_weight if score_weight else title_score
 
-        qualified = _is_valid_result_url(item.get("href", ""))
+        title_token_overlap = _token_overlap_score(query_title, result_title)
+        multiword_title = len(
+            re.findall(r"[a-z0-9]+", _fold_cover_text(query_title))
+        ) > 1
+        qualified = (
+            _is_valid_result_url(item.get("href", ""))
+            and book_match_score >= 0.45
+            and (not multiword_title or title_token_overlap >= 0.5)
+        )
         item["book_match_score"] = f"{book_match_score:.3f}"
         item["title_match_score"] = f"{title_score:.3f}"
         item["author_match_score"] = f"{author_score:.3f}"
         item["semantic_match_score"] = f"{semantic_score:.3f}"
+        item["title_token_overlap"] = f"{title_token_overlap:.3f}"
         item["link_category"] = category
         item["category_priority_score"] = f"{category_bonus:.2f}"
         item["relevance_gate"] = "pass" if qualified else "reject"
@@ -2360,34 +2539,48 @@ def _search_best_link(
     allow_fused_queries: bool = False,
 ) -> tuple[str, str, list[dict[str, str]], bool]:
     if not keywords and not title and not author and keyword_callback is None:
-        return "", "Khong co du thong tin de tim kiem.", [], False
+        fallback = _fallback_search_links("")
+        return (
+            fallback[0]["href"],
+            "Không có đủ thông tin để tìm kiếm; đây là link tìm sẵn.",
+            fallback,
+            False,
+        )
 
     try:
         import requests
-    except ImportError as exc:
-        raise RuntimeError("Chua cai requests. Hay lam theo README.md.") from exc
+    except ImportError:
+        requests = None
 
+    search_title = _clean_search_field(title)
+    search_author = _clean_search_field(author)
+    if allow_fused_queries and not search_title:
+        split_title = _split_fused_text(title)
+        if split_title:
+            search_title = _clean_search_field(split_title)
+    if allow_fused_queries and not search_author:
+        split_author = _split_fused_text(author)
+        if split_author:
+            search_author = _clean_search_field(split_author)
+    clean_keywords = [
+        cleaned for term in keywords
+        if (cleaned := _clean_search_field(term))
+    ]
     exact_queries: list[tuple[int, str]] = []
-    if title:
-        title_variants = _text_variants(title)
-        author_variants = _text_variants(author) if author else [""]
-        for title_variant in title_variants:
-            prefix = f'"{title_variant}"'
+    if search_title:
+        if search_author:
             exact_queries.extend((
-                (1, f'{prefix} (ebook OR pdf OR epub)'),
-                (2, f'{prefix} (sách OR tiki OR fahasa)'),
-                (3, f'{prefix} (review OR "đánh giá")'),
+                (1, f"{search_title} {search_author} ebook pdf"),
+                (2, f"{search_title} {search_author} mua sách"),
+                (3, f"{search_title} {search_author} review sách"),
             ))
-        for title_variant in title_variants:
-            for author_variant in author_variants:
-                if not author_variant:
-                    continue
-                prefix = f'"{title_variant}" "{author_variant}"'
-                exact_queries.extend((
-                    (1, f'{prefix} (ebook OR pdf OR epub)'),
-                    (2, f'{prefix} (sách OR tiki OR fahasa)'),
-                    (3, f'{prefix} (review OR "đánh giá")'),
-                ))
+        exact_queries.extend((
+            (1, f"{search_title} đọc online epub"),
+            (2, f"{search_title} nhà sách giá bán"),
+            (3, f"{search_title} review cảm nhận facebook"),
+            (3, f"{search_title} cảm nhận sau khi đọc tiktok"),
+            (3, f"{search_title} review sách youtube"),
+        ))
 
     def deduplicate_queries(queries: list[tuple[int, str]]) -> list[tuple[int, str]]:
         unique: list[tuple[int, str]] = []
@@ -2400,29 +2593,23 @@ def _search_best_link(
         return unique
 
     exact_queries = deduplicate_queries(exact_queries)
-    directional_suffix = {
-        1: '(ebook OR pdf OR epub OR "read online" OR "doc sach")',
-        2: '(bookstore OR "buy book" OR fahasa OR tiki OR nxb OR "nha sach")',
-        3: '(review OR "book review" OR summary OR "danh gia" OR "cam nhan" OR "tom tat")',
-    }
-    exact_queries = [
-        (tier, f"{query} {directional_suffix.get(tier, '')}".strip())
-        for tier, query in exact_queries
-    ]
     searxng_url = _searxng_base_url()
     seen_links: set[str] = set()
     results_by_link: dict[str, dict[str, str]] = {}
     found_results: list[dict[str, str]] = []
+    domain_counts: dict[str, int] = {}
     last_error = ""
     search_diagnostics: dict[str, str] = {}
     network_requested = False
+    search_started = time.monotonic()
+    network_request_count = 0
+    last_request_at = 0.0
     queries_attempted: set[str] = set()
     split_query_title = ""
     split_query_author = ""
     search_sources = ("SearXNG", "DuckDuckGo")
     source_new_link_counts = {source: 0 for source in search_sources}
     source_query_counts = {source: 0 for source in search_sources}
-    source_failure_streaks = {source: 0 for source in search_sources}
     source_valid_url_counts = {source: 0 for source in search_sources}
     source_empty_result_counts = {source: 0 for source in search_sources}
     source_error_counts = {source: 0 for source in search_sources}
@@ -2456,15 +2643,21 @@ def _search_best_link(
         details = re.sub(r"\s+", " ", str(exc)).strip()[:160]
         folded = details.casefold()
         response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
         if (
-            getattr(response, "status_code", None) in {401, 403}
+            status_code in {401, 403}
             or re.search(r"\b(?:http\s*)?(401|403)\b", folded)
         ):
             return f"authentication/authorization rejected ({details})"
-        if re.search(r"\b(429|rate.?limit|too many requests|throttl)", folded):
+        if (
+            re.search(r"\b(429|rate.?limit|too many requests|throttl)", folded)
+            or "ratelimit" in type(exc).__name__.casefold()
+        ):
             return f"rate limited ({details})"
         if (
-            isinstance(exc, (TimeoutError, ConnectionError))
+            status_code in {502, 503, 504}
+            or re.search(r"\b(?:http\s*)?(502|503|504)\b", folded)
+            or isinstance(exc, (TimeoutError, ConnectionError))
             or any(token in type(exc).__name__.casefold() for token in ("timeout", "connection"))
             or any(token in folded for token in ("timed out", "connection reset", "network"))
         ):
@@ -2472,7 +2665,15 @@ def _search_best_link(
         return f"exception {type(exc).__name__} ({details})"
 
     def query_searxng(active_query: str) -> list[dict[str, str]]:
-        language = "vi" if _looks_vietnamese(title or text) else "all"
+        if requests is None:
+            raise RuntimeError("Thiếu requests; không thể gọi SearXNG.")
+        language = "vi" if _looks_vietnamese(search_title or text) else "all"
+        remaining_budget = max(
+            0.0,
+            _SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - search_started),
+        )
+        connect_timeout = min(5.0, remaining_budget / 3)
+        read_timeout = min(10.0, remaining_budget - connect_timeout)
         with requests.get(
             f"{searxng_url}/search",
             params={
@@ -2485,7 +2686,7 @@ def _search_best_link(
                 "User-Agent": "TimSachTuAnhBia/1.0",
                 "Accept": "application/json",
             },
-            timeout=15,
+            timeout=(connect_timeout, read_timeout),
         ) as response:
             response.raise_for_status()
             payload = response.json()
@@ -2499,25 +2700,38 @@ def _search_best_link(
                 "source": "SearXNG",
                 "query": active_query,
             }
-            for item in payload.get("results", [])[:8]
+            for item in payload.get("results", [])[:10]
             if isinstance(item, dict)
         ]
 
     def query_ddgs(active_query: str) -> list[dict[str, str]]:
         from ddgs import DDGS
 
-        searcher = DDGS(timeout=15)
-        results = searcher.text(
-            active_query,
-            max_results=6,
-            safesearch="off",
-            backend="auto",
+        remaining_budget = max(
+            0.0,
+            _SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - search_started),
         )
+        searcher = DDGS(timeout=min(10.0, remaining_budget))
+        try:
+            results = searcher.text(
+                active_query,
+                region="vn-vi",
+                max_results=10,
+                safesearch="off",
+                backend="auto",
+            )
+        except Exception as exc:
+            if (
+                type(exc).__name__ == "DDGSException"
+                and "no results found" in str(exc).casefold()
+            ):
+                return []
+            raise
         return [
             {
                 "title": item.get("title", ""),
                 "href": item.get("href") or item.get("url") or "",
-                "body": item.get("body", ""),
+                "body": str(item.get("body", ""))[:300],
                 "source": "DuckDuckGo",
                 "query": active_query,
             }
@@ -2531,22 +2745,37 @@ def _search_best_link(
         if query_tier == 2:
             return "sales"
         if query_tier == 3:
-            return "review"
+            return "social"
         folded_query = _normalize_search_query(query)
         if re.search(r"\b(ebook|pdf|epub|read online|doc sach)\b", folded_query):
             return "ebook"
         if re.search(r"\b(bookstore|buy book|fahasa|tiki|nxb|nha sach)\b", folded_query):
             return "sales"
         if re.search(r"\b(review|summary|danh gia|cam nhan|tom tat)\b", folded_query):
-            return "review"
+            return "social"
         return "other"
 
     def grouped_results() -> list[dict[str, str]]:
         return _rank_grouped_search_results(
-            found_results, keywords, title, author, text
+            found_results, clean_keywords, search_title, search_author, text
         )
 
-    def run_queries(queries: list[tuple[int, str]]) -> tuple[str, str, list[dict[str, str]]] | None:
+    def targets_met() -> bool:
+        counts = {"ebook": 0, "sales": 0, "social": 0}
+        for item in found_results:
+            group = item.get("query_group", "")
+            if group in counts:
+                counts[group] += 1
+        return (
+            len(found_results) >= _TARGET_CANDIDATE_POOL
+            and counts["ebook"] >= 3
+            and counts["sales"] >= 3
+            and counts["social"] >= 2
+        )
+
+    def run_queries(
+        queries: list[tuple[int, str]],
+    ) -> tuple[str, str, list[dict[str, str]]] | None:
         nonlocal last_error, network_requested
 
         def choose_winner() -> tuple[str, str, list[dict[str, str]]] | None:
@@ -2565,31 +2794,110 @@ def _search_best_link(
             group: str,
             active_query: str,
         ) -> tuple[list[dict[str, str]], bool]:
-            nonlocal network_requested
+            nonlocal network_requested, network_request_count, last_request_at
             cache_source = f"{group}:{source}"
             cache_query = _normalize_search_query(active_query)
+            if source == "DuckDuckGo":
+                cache_query = f"vn-vi:{cache_query}"
             cached_results = _load_search_cache(cache_source, cache_query)
             if cached_results is not None:
                 return cached_results, True
 
+            if network_request_count >= _SEARCH_MAX_REQUESTS:
+                raise TimeoutError("Đã đạt giới hạn 10 truy vấn mạng cho bìa này.")
+            remaining_budget = (
+                _SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - search_started)
+            )
+            if remaining_budget <= 0.2:
+                raise TimeoutError("Đã hết ngân sách 45 giây tìm kiếm cho bìa này.")
+            breaker_remaining = _search_breaker_remaining(source)
+            if breaker_remaining > 0:
+                raise TimeoutError(
+                    f"Circuit breaker đang nghỉ thêm {int(breaker_remaining)} giây."
+                )
+            retry_remaining = _search_retry_remaining(source)
+            if retry_remaining > 0:
+                remaining_budget = (
+                    _SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - search_started)
+                )
+                if remaining_budget <= retry_remaining:
+                    raise TimeoutError(
+                        f"Không đủ ngân sách để đợi backoff {int(retry_remaining)} giây."
+                    )
+                time.sleep(retry_remaining)
+                _SEARCH_RETRY_AFTER.pop(source, None)
+            if last_request_at:
+                wait_seconds = random.uniform(1.0, 2.0)
+                remaining_budget = (
+                    _SEARCH_TIME_BUDGET_SECONDS - (time.monotonic() - search_started)
+                )
+                if remaining_budget > wait_seconds:
+                    time.sleep(wait_seconds)
+
             _log_step("Searching %s for: %s", source, active_query[:180])
             network_requested = True
+            network_request_count += 1
+            source_query_counts[source] += 1
+            last_request_at = time.monotonic()
             if source == "SearXNG":
-                return query_searxng(active_query), False
-            return query_ddgs(active_query), False
+                results = query_searxng(active_query)
+            else:
+                results = query_ddgs(active_query)
+            results = [
+                {
+                    **item,
+                    "title": str(item.get("title", ""))[:300],
+                    "body": str(item.get("body", ""))[:300],
+                }
+                for item in results
+            ]
+            _save_search_cache(cache_source, cache_query, results[:10])
+            return results, False
 
         for query_tier, query in queries:
-            if len(found_results) >= _TARGET_CANDIDATE_POOL:
+            if targets_met():
                 break
             queries_attempted.add(_normalize_search_query(query))
             group = query_group(query_tier, query)
             for source in search_sources:
-                if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                if targets_met():
                     break
+                if sum(
+                    item.get("query_group") == group
+                    for item in found_results
+                ) >= 7:
+                    continue
                 if source in disabled_sources:
                     continue
+                if network_request_count >= _SEARCH_MAX_REQUESTS:
+                    breaker_remaining = _search_breaker_remaining(source)
+                    source_status[source] = (
+                        f"circuit open for {int(breaker_remaining)} more seconds"
+                        if breaker_remaining > 0
+                        else (
+                            f"stopped at per-cover limit "
+                            f"({_SEARCH_MAX_REQUESTS} network queries)"
+                        )
+                    )
+                    break
+                if time.monotonic() - search_started >= _SEARCH_TIME_BUDGET_SECONDS:
+                    source_status[source] = (
+                        f"stopped at per-cover time limit "
+                        f"({_SEARCH_TIME_BUDGET_SECONDS} seconds)"
+                    )
+                    break
+                breaker_remaining = _search_breaker_remaining(source)
+                if breaker_remaining > 0:
+                    _, _, reason = _SEARCH_BREAKERS.get(
+                        source, (0, 0.0, "")
+                    )
+                    source_status[source] = (
+                        f"circuit open for {int(breaker_remaining)} more seconds "
+                        f"after {reason or 'repeated source failures'}"
+                    )
+                    search_diagnostics[source] = source_status[source]
+                    continue
                 try:
-                    source_query_counts[source] += 1
                     active_query = query
                     tier_results, from_cache = fetch_source(
                         source,
@@ -2604,7 +2912,6 @@ def _search_best_link(
                         source_empty_result_counts[source] += 1
                         simple_query = _simplify_search_query(query)
                         if simple_query and simple_query != query:
-                            source_query_counts[source] += 1
                             queries_attempted.add(_normalize_search_query(simple_query))
                             _log_step(
                                 "%s returned no valid URLs; retrying with a simplified query.",
@@ -2621,7 +2928,6 @@ def _search_best_link(
                                 if _is_valid_result_url(item.get("href", ""))
                             ]
                     if not tier_results:
-                        source_failure_streaks[source] = 0
                         source_status[source] = (
                             "original and simplified queries returned 0 valid URLs"
                             if _simplify_search_query(query) != query
@@ -2633,17 +2939,25 @@ def _search_best_link(
                         )
                         last_error = f"{source} returned 0 valid URLs for query: {active_query}"
                         search_diagnostics[source] = source_status[source]
+                        if not from_cache:
+                            _save_search_cache(
+                                f"{group}:{source}",
+                                (
+                                    f"vn-vi:{_normalize_search_query(active_query)}"
+                                    if source == "DuckDuckGo"
+                                    else _normalize_search_query(active_query)
+                                ),
+                                [],
+                            )
                         continue
 
-                    if not from_cache:
-                        _save_search_cache(
-                            f"{group}:{source}",
-                            _normalize_search_query(active_query),
-                            tier_results[:10],
-                        )
                     valid_link_count = len(tier_results)
                     source_valid_url_counts[source] += valid_link_count
                     new_link_count = 0
+                    group_link_count = sum(
+                        item.get("query_group") == group
+                        for item in found_results
+                    )
                     for item in tier_results:
                         item.setdefault("source", source)
                         item.setdefault("query", active_query)
@@ -2654,11 +2968,23 @@ def _search_best_link(
                             item["scoring_author"] = split_query_author
                         for score_key in (
                             "book_match_score", "title_match_score", "author_match_score",
-                            "semantic_match_score", "link_category", "category_priority_score",
+                            "semantic_match_score", "title_token_overlap", "link_category",
+                            "category_priority_score",
+                            "domain_trust_score", "snippet_evidence_score", "page_penalty",
                             "relevance_gate", "final_score",
                         ):
                             item.pop(score_key, None)
-                        href = item.get("href", "")
+                        href = _canonical_result_url(item.get("href", ""))
+                        if not href:
+                            continue
+                        host = (urlparse(href).hostname or "").casefold()
+                        domain = ".".join(host.split(".")[-2:])
+                        if group_link_count >= 7:
+                            continue
+                        if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                            continue
+                        if domain_counts.get(domain, 0) >= 2:
+                            continue
                         if href in seen_links:
                             if query_tier == 6:
                                 results_by_link[href].update({
@@ -2668,12 +2994,15 @@ def _search_best_link(
                                 })
                             continue
                         seen_links.add(href)
+                        item["href"] = href
                         results_by_link[href] = item
                         found_results.append(item)
+                        domain_counts[domain] = domain_counts.get(domain, 0) + 1
                         new_link_count += 1
+                        group_link_count += 1
                         if len(found_results) >= _TARGET_CANDIDATE_POOL:
                             break
-                    source_failure_streaks[source] = 0
+                    _record_search_success(source)
                     source_new_link_counts[source] += new_link_count
                     source_status[source] = (
                         f"returned {valid_link_count} valid URL(s), "
@@ -2681,31 +3010,40 @@ def _search_best_link(
                     )
                 except Exception as exc:  # blocks/rate limits should not stop the other source/pages
                     details = re.sub(r"\s+", " ", str(exc)).strip()[:180]
-                    last_error = f"Loi {source} ({type(exc).__name__}): {details} | Query: {query}"
+                    last_error = f"{source} ({type(exc).__name__}): {details} | Query: {query}"
                     failure_reason = describe_source_failure(exc)
                     source_error_counts[source] += 1
-                    source_failure_streaks[source] += 1
                     search_diagnostics[source] = failure_reason
-                    if "authentication/authorization" in failure_reason:
-                        disabled_sources.add(source)
+                    if not failure_reason.startswith(("rate limited", "network/timeout")):
                         source_status[source] = (
-                            "disabled for this cover after authentication failure: "
+                            "non-transient failure (not counted toward circuit breaker): "
                             + failure_reason
                         )
-                    elif source_failure_streaks[source] >= _SOURCE_FAILURE_STREAK_LIMIT:
-                        disabled_sources.add(source)
+                        continue
+                    breaker_remaining = _record_search_failure(source, failure_reason)
+                    if breaker_remaining > 0:
                         source_status[source] = (
-                            f"disabled for this cover after "
-                            f"{source_failure_streaks[source]} consecutive failures: "
-                            f"{failure_reason}"
+                            f"circuit open for {int(breaker_remaining)} seconds after "
+                            f"{_SOURCE_FAILURE_STREAK_LIMIT} real failures: {failure_reason}"
                         )
                     else:
+                        failures, _, _ = _SEARCH_BREAKERS.get(
+                            source, (0, 0.0, "")
+                        )
+                        if "rate limited" in failure_reason:
+                            delay = 5 if failures == 1 else 15
+                            _SEARCH_RETRY_AFTER[source] = time.monotonic() + delay
+                            source_status[source] = (
+                                f"rate limited; retrying after {delay} seconds: "
+                                f"{failure_reason}"
+                            )
+                            continue
                         source_status[source] = (
-                            f"failed ({source_failure_streaks[source]}/"
+                            f"failed ({failures}/"
                             f"{_SOURCE_FAILURE_STREAK_LIMIT} consecutive failures): "
                             f"{failure_reason}"
                         )
-                if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                if targets_met() or network_request_count >= _SEARCH_MAX_REQUESTS:
                     break
         if found_results:
             winner = choose_winner()
@@ -2716,27 +3054,27 @@ def _search_best_link(
     run_queries(exact_queries)
 
     # First loosen the query without adding KeyBERT terms or Boolean operators.
-    simple_terms = [term for term in (title, author) if term.strip()]
-    if simple_terms and len(found_results) < _TARGET_CANDIDATE_POOL:
+    simple_terms = [term for term in (search_title, search_author) if term.strip()]
+    if simple_terms and not targets_met():
         simple_terms.append("sách" if _book_query_term(text) != "book" else "book")
         simple_query = " ".join(simple_terms)
-        run_queries([(4, simple_query)])
+        run_queries([(1, f"{simple_query} ebook pdf"), (2, f"{simple_query} mua sách"), (3, f"{simple_query} review")])
 
     # Retry with only the title if OCR got the author wrong or query terms
     # from the cover make the search too restrictive.
-    if title and len(found_results) < _TARGET_CANDIDATE_POOL:
-        run_queries([(4, variant) for variant in _text_variants(title)])
+    if search_title and not targets_met():
+        run_queries([(1, f"{search_title} ebook"), (2, f"{search_title} nhà sách"), (3, f"{search_title} review")])
 
     if (
         allow_fused_queries
-        and title
-        and len(found_results) < _TARGET_CANDIDATE_POOL
+        and search_title
+        and not targets_met()
     ):
         split_title = _split_fused_text(title)
         split_author = _split_fused_text(author) if author else None
         if split_title or split_author:
-            split_query_title = split_title or title
-            split_query_author = split_author or author
+            split_query_title = _clean_search_field(split_title or search_title)
+            split_query_author = _clean_search_field(split_author or search_author)
             split_terms = [
                 split_query_title,
                 split_query_author,
@@ -2751,23 +3089,24 @@ def _search_best_link(
                 )
                 run_queries([(6, split_query)])
 
-    if (
-        keyword_callback is not None
-        and not keywords
-        and len(found_results) < _TARGET_CANDIDATE_POOL
-    ):
+    if keyword_callback is not None and not clean_keywords and not targets_met():
         try:
-            keywords = keyword_callback()
+            clean_keywords = [
+                cleaned for term in keyword_callback()
+                if (cleaned := _clean_search_field(term))
+            ]
         except Exception as exc:
             details = re.sub(r"\s+", " ", str(exc)).strip()[:160]
             last_error = f"KeyBERT bo tro loi: {type(exc).__name__}: {details}"
 
-    title_word_count = len(re.findall(r"[a-z0-9]+", _fold_cover_text(title)))
+    title_word_count = len(re.findall(r"[a-z0-9]+", _fold_cover_text(search_title)))
     title_is_weak = title_word_count < 2
-    if title_is_weak or len(found_results) < 15:
-        keyword_terms = _fallback_query_terms(keywords, "", "", "")
+    if (title_is_weak or len(found_results) < _TARGET_CANDIDATE_POOL) and not targets_met():
+        keyword_terms = _fallback_query_terms(clean_keywords, "", "", "")
         if len(keyword_terms) < 2:
-            keyword_terms = _fallback_query_terms([], title, author, publisher)
+            keyword_terms = _fallback_query_terms(
+                [], search_title, search_author, _clean_search_field(publisher)
+            )
         keyword_base = " ".join(keyword_terms[:5])
         if keyword_base:
             context_queries = [
@@ -2788,17 +3127,21 @@ def _search_best_link(
                 )
                 run_queries(pending_context_queries)
 
-    fallback_terms = _fallback_query_terms(keywords, title, author, publisher)
+    fallback_terms = _fallback_query_terms(
+        clean_keywords, search_title, search_author, _clean_search_field(publisher)
+    )
     if (
         fallback_terms
-        and len(found_results) < _TARGET_CANDIDATE_POOL
+        and not targets_met()
     ):
         fallback_query = " ".join([*fallback_terms, _book_query_term(text)])
         if _normalize_search_query(fallback_query) not in queries_attempted:
             run_queries([(5, fallback_query)])
 
-    if len(found_results) < 5:
-        compact_terms = _fallback_query_terms(keywords, title, author, publisher)
+    if not found_results:
+        compact_terms = _fallback_query_terms(
+            clean_keywords, search_title, search_author, _clean_search_field(publisher)
+        )
         compact_query = " ".join([
             *compact_terms[:4],
             _book_query_term(text),
@@ -2819,13 +3162,19 @@ def _search_best_link(
     if found_results:
         ranked_results = grouped_results()
         if not ranked_results:
-            return "", "Không có URL kết quả hợp lệ.", [], network_requested
+            fallback = _fallback_search_links(search_title or " ".join(clean_keywords))
+            return (
+                fallback[0]["href"],
+                "Không có link phù hợp; đây là link tìm sẵn.",
+                fallback,
+                network_requested,
+            )
         first = ranked_results[0]
         search_info = f"{first.get('source', '')}: {first.get('query', '')}"
         if len(ranked_results) < _TOP_LINKS_LIMIT:
             search_info += (
                 f" | Chỉ tìm được {len(ranked_results)}/{_TOP_LINKS_LIMIT} "
-                "URL hợp lệ sau khi kiểm tra các nguồn."
+                "link khớp tên sách sau khi kiểm tra các nguồn."
             )
         return (
             first["href"],
@@ -2835,9 +3184,9 @@ def _search_best_link(
         )
 
     if not exact_queries and not fallback_terms:
-        last_error = last_error or "Khong co du thong tin de tim kiem."
+        last_error = last_error or "Không có đủ thông tin để tìm kiếm."
     no_links_note = (
-        "Không lấy được link nào từ công cụ tìm kiếm (API/mạng lỗi hoặc query không trả kết quả)."
+        "Không lấy được kết quả cụ thể từ công cụ tìm kiếm; bên dưới là link tìm sẵn."
     )
     if last_error:
         detail = " | ".join(
@@ -2845,7 +3194,8 @@ def _search_best_link(
             for source, reason in search_diagnostics.items()
         ) or last_error
         no_links_note += " Chi tiết: " + detail[:900]
-    return "", no_links_note, [], network_requested
+    fallback = _fallback_search_links(search_title or " ".join(clean_keywords))
+    return fallback[0]["href"], no_links_note, fallback, network_requested
 
 
 
@@ -2866,6 +3216,8 @@ def process_pdf(
         raise ValueError("Khong mo duoc PDF. Hay kiem tra file co bi hong khong.") from exc
 
     results: list[CoverResult] = []
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
     ocr_worker: _OCRProcessClient | None = None
     ocr_failure = ""
     ocr_worker_recovery_attempted = False
@@ -3028,13 +3380,16 @@ def process_pdf(
                     if keyword_error:
                         note = f"{note} | {keyword_error}" if note else keyword_error
                 else:
-                    keywords, link, search_results = [], "", []
+                    keywords = []
+                    search_results = _fallback_search_links(title or "")
+                    link = search_results[0]["href"]
                     note = (
                         f"OCR worker failed; this and remaining covers were not OCR-processed: "
                         f"{ocr_failure}"
                         if ocr_failure
                         else "OCR khong nhan ra chu tren bia nay."
                     )
+                    note += " Có thể mở các link tìm sẵn để tra cứu thủ công."
 
                 results.append(CoverResult(
                     cover_number=cover_number,
@@ -3058,6 +3413,8 @@ def process_pdf(
                     author_raw=author_raw,
                     publisher_raw=publisher_raw,
                 ))
+                _write_results_file(output, results)
+                _log_step("Saved results through cover %d.", cover_number)
                 # Space out searches to reduce rate limiting by the provider.
                 if network_requested and cover_number < total:
                     time.sleep(1)
@@ -3073,10 +3430,29 @@ def process_pdf(
         document.close()
 
     _log_step("Writing PDF processing results to %s.", output_path)
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(format_results(results), encoding="utf-8")
+    _write_results_file(output, results)
     return results
+
+
+def _write_results_file(output_path: Path, results: list[CoverResult]) -> None:
+    """Atomically replace the report so a failed write preserves prior results."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(format_results(results))
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
 
 
 def process_image(
@@ -3161,8 +3537,13 @@ def process_image(
         if keyword_error:
             note = f"{note} | {keyword_error}" if note else keyword_error
     else:
-        keywords, link, search_results = [], "", []
-        note = "OCR khong nhan ra chu tren anh nay."
+        keywords = []
+        search_results = _fallback_search_links("")
+        link = search_results[0]["href"]
+        note = (
+            "OCR không nhận ra chữ trên ảnh này. Có thể mở các link tìm sẵn "
+            "để tra cứu thủ công."
+        )
 
     results = [CoverResult(
         cover_number=1,
@@ -3225,7 +3606,7 @@ def format_results(results: list[CoverResult]) -> str:
             + (", ".join(result.keywords) if result.keywords else "(không có)")
         )
         lines.append("Link đầu tiên tìm được: " + (result.link or "(chưa tìm được link)"))
-        lines.append("Các link tìm được (tối đa 5, xếp theo điểm):")
+        lines.append("Các link tìm được (tối đa 10, xếp theo điểm):")
         if result.search_results:
             for index, candidate in enumerate(result.search_results, start=1):
                 title = candidate.get("title", "") or "(không có tiêu đề)"

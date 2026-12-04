@@ -7,6 +7,7 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
+from urllib.parse import urlparse
 from unittest.mock import patch
 
 import numpy as np
@@ -42,6 +43,16 @@ from manguon import (
 
 
 class ModelPipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        manguon._SEARCH_BREAKERS.clear()
+        manguon._SEARCH_RETRY_AFTER.clear()
+        delay_patch = patch("manguon.random.uniform", return_value=0.0)
+        delay_patch.start()
+        self.addCleanup(delay_patch.stop)
+        sleep_patch = patch("manguon.time.sleep", return_value=None)
+        sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
     def test_searxng_config_normalizes_and_persists_instance_url(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
             os.environ, {"LOCALAPPDATA": temp_dir}, clear=True
@@ -423,6 +434,20 @@ class ModelPipelineTests(unittest.TestCase):
         )
         self.assertEqual(_extract_cover_fields([publisher_line])[2], "NXB TRE")
 
+    def test_search_query_cleanup_removes_slogans_and_fused_ocr_noise(self) -> None:
+        self.assertEqual(
+            manguon._clean_search_field(
+                "Đắc Nhân Tâm cuốn sách hay nhất mọi thời đại"
+            ),
+            "dac nhan tam",
+        )
+        self.assertEqual(
+            manguon._clean_search_field(
+                "Đắc Nhân Tâm Cuonsachhaynhatmoithoidai NGUYENVANPHUOC"
+            ),
+            "Đắc Nhân Tâm",
+        )
+
     def test_anomaly_signals_enable_bounded_layout_and_author_fallbacks(self) -> None:
         def line(text, confidence, left, top, width, height):
             return OCRLine(
@@ -536,7 +561,7 @@ class ModelPipelineTests(unittest.TestCase):
 
         def fake_get(url, **kwargs):
             self.assertEqual(url, "http://searx.test/search")
-            self.assertEqual(kwargs["timeout"], 15)
+            self.assertEqual(kwargs["timeout"], (5, 10))
             self.assertEqual(kwargs["headers"]["Accept"], "application/json")
             searx_queries.append(kwargs["params"]["q"])
             return EmptyResponse()
@@ -577,22 +602,13 @@ class ModelPipelineTests(unittest.TestCase):
                 author="Nguyễn Nhật Ánh",
             )
 
-        self.assertEqual(searx_queries.count("THE LITTLE PRINCE book"), 1)
+        self.assertTrue(any("THE LITTLE PRINCE" in query for query in searx_queries))
         self.assertTrue(any(
             "Đắc" in query
             and "Nguyễn Nhật Ánh" in query
-            and "book" in query
             for query in searx_queries
         ))
-        title_only_query = next(
-            index for index, query in enumerate(searx_queries)
-            if query.startswith('"Đắc" (ebook')
-        )
-        author_query = next(
-            index for index, query in enumerate(searx_queries)
-            if query.startswith('"Đắc" "Nguyễn Nhật Ánh" (ebook')
-        )
-        self.assertLess(title_only_query, author_query)
+        self.assertTrue(all("(" not in query and " OR " not in query for query in searx_queries))
         self.assertTrue(ddg_queries)
 
         unrelated = {
@@ -612,8 +628,8 @@ class ModelPipelineTests(unittest.TestCase):
             "THELITTLEPRINCE",
             0,
         )
-        self.assertIs(selected, unrelated)
-        self.assertEqual(unrelated["relevance_gate"], "pass")
+        self.assertIsNone(selected)
+        self.assertEqual(unrelated["relevance_gate"], "reject")
         self.assertLess(float(unrelated["book_match_score"]), 0.60)
         wikipedia_result = {
             "title": "Darshan (Tamil actor)",
@@ -629,9 +645,9 @@ class ModelPipelineTests(unittest.TestCase):
             "Đắc Nhân Tâm",
             0,
         )
-        self.assertIs(selected, wikipedia_result)
+        self.assertIsNone(selected)
         self.assertEqual(wikipedia_result["link_category"], "other")
-        self.assertEqual(wikipedia_result["relevance_gate"], "pass")
+        self.assertEqual(wikipedia_result["relevance_gate"], "reject")
         self.assertLess(float(wikipedia_result["title_match_score"]), 0.55)
 
         exact_wikipedia_result = {
@@ -660,8 +676,11 @@ class ModelPipelineTests(unittest.TestCase):
             ("THELITTLEPRINCE", "", ""),
         )
 
-    def test_search_collects_candidate_pool_and_returns_global_top_five(self) -> None:
+    def test_search_collects_twenty_candidates_and_returns_global_top_ten(self) -> None:
         class BookResponse:
+            def __init__(self, request_number):
+                self.request_number = request_number
+
             ok = True
 
             def __enter__(self):
@@ -678,7 +697,7 @@ class ModelPipelineTests(unittest.TestCase):
                     "results": [
                         {
                             "title": "The Hobbit",
-                            "url": f"https://searx.example/result-{index}",
+                            "url": f"https://searx-{self.request_number}-{index}.example/result-{index}",
                             "content": "A book by J. R. R. Tolkien",
                         } for index in range(8)
                     ],
@@ -692,7 +711,7 @@ class ModelPipelineTests(unittest.TestCase):
             self.assertEqual(kwargs["params"]["format"], "json")
             self.assertEqual(kwargs["params"]["safesearch"], "0")
             request_calls.append((url, kwargs))
-            return BookResponse()
+            return BookResponse(len(request_calls))
 
         requests_module.get = fake_get
         ddgs_module = ModuleType("ddgs")
@@ -740,11 +759,10 @@ class ModelPipelineTests(unittest.TestCase):
                 author="J. R. R. Tolkien",
             )
 
-        self.assertGreaterEqual(len(request_calls), 2)
-        self.assertGreaterEqual(len(ddgs_calls), 1)
+        self.assertGreaterEqual(len(request_calls), 3)
         self.assertIn(manguon._TARGET_CANDIDATE_POOL, observed_pool_sizes)
-        self.assertEqual(len(results), 5)
-        self.assertEqual(len({result["href"] for result in results}), 5)
+        self.assertEqual(len(results), 10)
+        self.assertEqual(len({result["href"] for result in results}), 10)
         self.assertEqual(link, results[0]["href"])
         self.assertEqual(
             [float(item["final_score"]) for item in results],
@@ -775,7 +793,7 @@ class ModelPipelineTests(unittest.TestCase):
 
         def fake_get(url, params, timeout, headers):
             self.assertEqual(url, "http://searx.test/search")
-            self.assertEqual(timeout, 15)
+            self.assertEqual(timeout, (5, 10))
             self.assertEqual(headers["Accept"], "application/json")
             searx_queries.append(params["q"])
             return EmptyResponse()
@@ -815,16 +833,269 @@ class ModelPipelineTests(unittest.TestCase):
                 title="The Hobbit",
             )
 
-        self.assertEqual(link, "")
-        self.assertEqual(results, [])
-        self.assertEqual(len(ddg_queries), 2)
-        complex_query = next(query for query in searx_queries if " OR " in query)
-        self.assertIn(manguon._simplify_search_query(complex_query), searx_queries)
+        self.assertIn("fahasa.com", link)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(len(ddg_queries), 3)
+        self.assertTrue(all(" OR " not in query and "(" not in query for query in searx_queries))
+        self.assertTrue(any("ebook" in query for query in ddg_queries))
         self.assertIn("SearXNG", note)
         self.assertIn("DuckDuckGo", note)
         self.assertTrue(any("SearXNG: new_unique_links=0" in msg for msg in logged_messages))
-        self.assertTrue(any("DuckDuckGo" in msg and "disabled for this cover" in msg for msg in logged_messages))
+        self.assertTrue(any("DuckDuckGo" in msg and "circuit open" in msg for msg in logged_messages))
         self.assertTrue(any("candidate pool before ranking: 0" in msg for msg in logged_messages))
+
+    def test_ddgs_no_results_is_empty_and_search_continues_with_vietnamese_region(self) -> None:
+        class DDGSException(Exception):
+            pass
+
+        calls = []
+        cache_lookups = []
+
+        class FakeDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, **kwargs):
+                calls.append((query, kwargs, self.timeout))
+                if len(calls) == 1:
+                    raise DDGSException("No results found.")
+                return [{
+                    "href": "https://books.google.com/books?id=the-hobbit",
+                    "title": "The Hobbit",
+                    "body": "The Hobbit by J. R. R. Tolkien, ebook",
+                }]
+
+        ddgs_module = ModuleType("ddgs")
+        ddgs_module.DDGS = FakeDDGS
+        requests_module = ModuleType("requests")
+        requests_module.get = lambda *_args, **_kwargs: self.fail(
+            "Unconfigured SearXNG must not be queried"
+        )
+        with patch.dict(
+            sys.modules,
+            {"ddgs": ddgs_module, "requests": requests_module},
+        ), patch("manguon._searxng_base_url", return_value=""), patch(
+            "manguon._load_search_cache",
+            side_effect=lambda source, query: cache_lookups.append((source, query)) or None,
+        ), patch("manguon._save_search_cache"):
+            link, _note, results, requested = _search_best_link(
+                ["The Hobbit", "J. R. R. Tolkien"],
+                "The Hobbit",
+                title="The Hobbit",
+                author="J. R. R. Tolkien",
+            )
+
+        self.assertTrue(requested)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["region"], "vn-vi")
+        self.assertEqual(calls[0][1]["max_results"], 10)
+        self.assertEqual(calls[0][2], 10)
+        self.assertTrue(all(
+            "(" not in query and " OR " not in query
+            for query, _options, _timeout in calls
+        ))
+        self.assertEqual(link, "https://books.google.com/books?id=the-hobbit")
+        self.assertEqual(results[0]["link_category"], "ebook")
+        self.assertEqual(manguon._SEARCH_BREAKERS, {})
+        self.assertTrue(all(
+            query.startswith("vn-vi:")
+            for source, query in cache_lookups
+            if source.endswith(":DuckDuckGo")
+        ))
+
+    def test_search_cache_persists_negative_results_in_wal_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ, {"LOCALAPPDATA": temp_dir}, clear=True
+        ), patch("manguon._SEARCH_CACHE_PATH", None):
+            manguon._save_search_cache("ebook:DuckDuckGo", "vn-vi:the hobbit", [])
+            self.assertEqual(
+                manguon._load_search_cache(
+                    "ebook:DuckDuckGo", "vn-vi:the hobbit"
+                ),
+                [],
+            )
+            connection = manguon.sqlite3.connect(
+                Path(temp_dir) / "TimSachTuAnhBia" / "search_cache.sqlite3"
+            )
+            try:
+                journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            finally:
+                connection.close()
+        self.assertEqual(journal_mode, "wal")
+
+    def test_search_without_ocr_data_still_returns_direct_search_links(self) -> None:
+        link, note, results, requested = _search_best_link([], "")
+
+        self.assertFalse(requested)
+        self.assertIn("link tìm sẵn", note)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(link, results[0]["href"])
+
+    def test_non_transient_search_errors_do_not_open_circuit_breaker(self) -> None:
+        class InvalidJSONResponse:
+            def json(self):
+                raise ValueError("invalid JSON response")
+
+        class FakeDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, _query, **_kwargs):
+                return [{
+                    "href": "https://books.google.com/books?id=the-hobbit",
+                    "title": "The Hobbit",
+                    "body": "The Hobbit ebook",
+                }]
+
+        ddgs_module = ModuleType("ddgs")
+        ddgs_module.DDGS = FakeDDGS
+        requests_module = ModuleType("requests")
+        requests_module.get = lambda *_args, **_kwargs: InvalidJSONResponse()
+        with patch.dict(
+            sys.modules,
+            {"ddgs": ddgs_module, "requests": requests_module},
+        ), patch("manguon._searxng_base_url", return_value="http://searx.test"), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"):
+            _search_best_link(["The Hobbit"], "The Hobbit", title="The Hobbit")
+
+        self.assertNotIn("SearXNG", manguon._SEARCH_BREAKERS)
+        self.assertNotIn("DuckDuckGo", manguon._SEARCH_BREAKERS)
+
+    def test_pdf_output_keeps_completed_covers_if_later_cover_fails(self) -> None:
+        class FakeWorker:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def recognize(self, _image):
+                return [
+                    OCRLine(
+                        "THE HOBBIT",
+                        0.95,
+                        ((50, 100), (250, 100), (250, 140), (50, 140)),
+                    )
+                ]
+
+            def close(self):
+                pass
+
+        document = manguon.pymupdf.open()
+        document.new_page(width=300, height=400)
+        document.new_page(width=300, height=400)
+        pdf_bytes = document.tobytes()
+        document.close()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "partial-results.txt"
+            with patch.dict(os.environ, {"TIMSACH_ENABLE_KEYBERT": "0"}), patch(
+                "manguon._OCRProcessClient", return_value=FakeWorker()
+            ), patch(
+                "manguon._search_best_link",
+                side_effect=[
+                    ("", "offline test", [], False),
+                    RuntimeError("simulated later-cover failure"),
+                ],
+            ), self.assertRaisesRegex(RuntimeError, "simulated later-cover failure"):
+                process_pdf(pdf_bytes, output_path=output_path)
+
+            saved = output_path.read_text(encoding="utf-8")
+
+        self.assertIn("Bìa 01", saved)
+        self.assertNotIn("Bìa 02", saved)
+
+    def test_three_real_source_failures_open_shared_breaker_and_use_search_links(self) -> None:
+        class RateLimitException(Exception):
+            pass
+
+        calls = []
+
+        class RateLimitedDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, query, **_kwargs):
+                calls.append(query)
+                raise RateLimitException("429 Too Many Requests")
+
+        ddgs_module = ModuleType("ddgs")
+        ddgs_module.DDGS = RateLimitedDDGS
+        with patch.dict(sys.modules, {"ddgs": ddgs_module}), patch(
+            "manguon._searxng_base_url", return_value=""
+        ), patch("manguon._load_search_cache", return_value=None), patch(
+            "manguon._save_search_cache"
+        ), patch("manguon.time.sleep") as sleep_mock:
+            link, note, links, _ = _search_best_link(
+                ["The Hobbit"],
+                "The Hobbit",
+                title="The Hobbit",
+            )
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            [call.args[0] for call in sleep_mock.call_args_list if call.args[0]],
+            [5, 15],
+        )
+        self.assertIn("circuit open", note)
+        self.assertEqual(manguon._SEARCH_BREAKERS["DuckDuckGo"][0], 0)
+        self.assertGreater(manguon._search_breaker_remaining("DuckDuckGo"), 0)
+        self.assertEqual(link, links[0]["href"])
+        self.assertEqual(links[0]["source"], "Link tìm sẵn")
+        self.assertIn("fahasa.com", link)
+
+    def test_ranker_returns_ten_links_with_group_quotas_and_domain_cap(self) -> None:
+        candidates = []
+        categories = (
+            ("ebook", ("books.google.com", "archive.org", "openlibrary.org")),
+            ("sales", ("fahasa.com", "tiki.vn", "nhanam.vn")),
+            ("social_feedback", ("reddit.com", "tiktok.com", "facebook.com")),
+            ("other", ("example.net",)),
+        )
+        index = 0
+        for category, hosts in categories:
+            count = {"ebook": 3, "sales": 3, "social_feedback": 2, "other": 12}[category]
+            for item_number in range(count):
+                index += 1
+                host = hosts[item_number % len(hosts)]
+                if category == "social_feedback":
+                    href = f"https://www.{host}/r/books/comments/{index}"
+                    query_group = "social"
+                    body = "Reader review and feedback for The Hobbit"
+                else:
+                    href = f"https://{host}/book-{item_number}-{index}"
+                    query_group = category
+                    body = (
+                        "The Hobbit ebook epub" if category == "ebook"
+                        else "Buy The Hobbit book, price and review"
+                    )
+                candidates.append({
+                    "title": "The Hobbit",
+                    "canonical_title": "The Hobbit",
+                    "href": href,
+                    "body": body,
+                    "query_group": query_group,
+                })
+
+        top = _rank_grouped_search_results(
+            candidates, ["The Hobbit"], "The Hobbit", "", "The Hobbit"
+        )
+
+        self.assertEqual(len(top), 10)
+        self.assertGreaterEqual(
+            sum(item["link_category"] == "ebook" for item in top), 3
+        )
+        self.assertGreaterEqual(
+            sum(item["link_category"] == "sales" for item in top), 3
+        )
+        self.assertGreaterEqual(
+            sum(item["link_category"] == "social_feedback" for item in top), 2
+        )
+        domains = [
+            ".".join((urlparse(item["href"]).hostname or "").split(".")[-2:])
+            for item in top
+        ]
+        self.assertLessEqual(max(domains.count(domain) for domain in set(domains)), 2)
 
     def test_search_reports_partial_result_count_when_fewer_than_five_links_exist(self) -> None:
         class BookResponse:
@@ -877,7 +1148,7 @@ class ModelPipelineTests(unittest.TestCase):
 
         self.assertEqual(link, "https://searx.example/one-result")
         self.assertEqual(len(results), 1)
-        self.assertIn("Chỉ tìm được 1/5 URL hợp lệ", search_info)
+        self.assertIn("Chỉ tìm được 1/10 link khớp tên sách", search_info)
 
     def test_search_ranking_uses_entire_pool_and_report_includes_scores(self) -> None:
         candidates = [
@@ -912,11 +1183,14 @@ class ModelPipelineTests(unittest.TestCase):
             "",
             "The Hobbit",
         )
-        self.assertEqual(len(top), 5)
+        self.assertLessEqual(len(top), 7)
         self.assertNotIn("javascript:alert(1)", [item["href"] for item in top])
         scores = [float(item["final_score"]) for item in top]
         self.assertEqual(scores, sorted(scores, reverse=True))
-        self.assertEqual([item["group_rank"] for item in top], ["1", "2", "3", "4", "5"])
+        self.assertEqual(
+            [item["group_rank"] for item in top],
+            [str(index) for index in range(1, len(top) + 1)],
+        )
 
         result = CoverResult(
             cover_number=1,
@@ -932,7 +1206,7 @@ class ModelPipelineTests(unittest.TestCase):
         report = manguon.format_results([result])
         self.assertIn("Link đầu tiên tìm được: " + top[0]["href"], report)
         self.assertIn("[điểm " + top[0]["final_score"] + "]", report)
-        self.assertEqual(report.count("Query: The Hobbit"), 5)
+        self.assertEqual(report.count("Query: The Hobbit"), len(top))
 
         one_candidate = _rank_grouped_search_results(
             candidates[:1],
@@ -1103,6 +1377,8 @@ class ModelPipelineTests(unittest.TestCase):
                 results = process_pdf(pdf_bytes, output_path=output_path)
         self.assertEqual(len(results), 1)
         self.assertIn("child failed", results[0].note)
+        self.assertIn("fahasa.com", results[0].link)
+        self.assertEqual(len(results[0].search_results), 4)
 
     def test_pdf_restarts_ocr_worker_once_and_retries_current_cover(self) -> None:
         class DeadWorker:
