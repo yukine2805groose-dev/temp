@@ -6,13 +6,14 @@
 2. Dùng PaddleOCR nhận dạng chữ tiếng Việt và tiếng Anh; chỉ thử tối đa hai biến thể xoay khi OCR nhận được quá ít chữ.
 3. Giữ confidence và bounding box của OCR để ước tính tên sách/tác giả theo cỡ chữ; dùng KeyBERT làm phương án dự phòng.
 4. Xếp hạng kết quả bằng so khớp fuzzy, cosine similarity và ưu tiên domain bán sách uy tín.
-5. Tìm bằng Bing trước, tự chuyển sang DuckDuckGo khi Bing bị chặn, trả trang rỗng hoặc không có kết quả phù hợp; cache kết quả theo nguồn/query trong 14 ngày để chạy lại nhanh hơn.
+5. Tìm bằng SearXNG và DuckDuckGo; SearXNG có thể cấu hình qua biến môi trường hoặc file cục bộ, còn DuckDuckGo vẫn chạy nếu SearXNG chưa được cấu hình; cache kết quả theo nguồn/query trong 14 ngày để chạy lại nhanh hơn.
 6. Hiển thị và lưu văn bản OCR, tên sách/tác giả ước tính, từ khóa, link được chọn cùng link ứng viên trong `ket_qua.txt`.
 
 ## Yêu cầu
 
 - Windows 64-bit và Python 3.10 64-bit.
 - Kết nối Internet ổn định khi cài thư viện và khi chạy tìm kiếm. PaddleOCR tải mô hình khi chạy OCR lần đầu. EasyOCR fallback, KeyBERT và semantic similarity được tắt mặc định; chỉ tải mô hình tương ứng khi bật bằng biến môi trường.
+- SearXNG là tùy chọn. Để dùng instance riêng, đặt `$env:SEARXNG_URL = "http://127.0.0.1:8080"` trước khi mở app; endpoint cần bật JSON. Hướng dẫn chi tiết ở [SEARXNG_SETUP.md](./SEARXNG_SETUP.md). DuckDuckGo tiếp tục được dùng khi chưa cấu hình SearXNG.
 - Đồ án chạy trên CPU; xử lý 30 bìa có thể mất vài phút. Công cụ tìm kiếm có thể giới hạn tần suất truy vấn.
 - Mỗi trang PDF được giới hạn tối đa 12 triệu pixel và cạnh dài 4.800 pixel khi render; ảnh tải lên lớn hơn 48 triệu pixel sẽ bị từ chối. Số lần thử OCR lại mặc định tối đa hai lần.
 
@@ -68,12 +69,11 @@ Log chẩn đoán được ghi và flush sau từng bước vào `%LOCALAPPDATA%
 
 ### Bật các model tùy chọn
 
-Mặc định, PaddleOCR chạy trong process con riêng. EasyOCR fallback, KeyBERT và semantic similarity không được nạp. Để bật tùy chọn, đặt biến môi trường trong PowerShell trước khi khởi chạy:
+PaddleOCR chạy trong process con riêng. EasyOCR fallback và semantic similarity không được nạp mặc định. KeyBERT được nạp trễ, tối đa một lần mỗi process, chỉ khi bộ từ khóa OCR có dưới 3 cụm hoặc tín hiệu OCR bất thường; văn bản được lọc dòng rác/NXB, bỏ token đơn lẻ, thử tách từ dính và giới hạn 2.000 ký tự trước khi gửi model. KeyBERT tìm cụm 1–4 từ, sau đó lọc stopword và khử trùng lặp. Có thể tắt KeyBERT bằng `TIMSACH_ENABLE_KEYBERT=0`. Để bật các tùy chọn còn lại, đặt biến môi trường trong PowerShell trước khi khởi chạy:
 
 ```powershell
 $env:TIMSACH_ENABLE_EASYOCR = "1"       # Chỉ dùng làm fallback với TIMSACH_OCR_ENGINE=auto
 $env:TIMSACH_OCR_ENGINE = "auto"
-$env:TIMSACH_ENABLE_KEYBERT = "1"
 $env:TIMSACH_ENABLE_SEMANTIC = "1"
 $env:TIMSACH_NATIVE_THREADS = "2"
 $env:TIMSACH_OCR_MAX_RETRIES = "2"
@@ -109,6 +109,6 @@ python manguon.py "anh.pdf" --output "ket_qua.txt"
 
 ## Cách đọc kết quả và giới hạn
 
-Với mỗi bìa, `ket_qua.txt` ghi văn bản OCR, từ khóa KeyBERT, link phù hợp nhất nếu đủ tin cậy và tối đa 5 link Bing nhận được (gồm tiêu đề, địa chỉ và mô tả). Giao diện cũng có mục mở rộng để xem đủ các thông tin này. Nếu không chọn được link, ghi chú sẽ nêu lý do và các ứng viên Bing vẫn được giữ lại nếu có. Bing có thể giới hạn truy vấn; OCR cũng có thể nhầm chữ nếu bìa quá mờ, nhỏ hoặc chụp nghiêng nhiều. Hãy mở link để xác nhận đúng tên sách. Xoay bìa 90/270 độ được thử lại khi lượt OCR đầu tiên nhận ra quá ít chữ.
+Với mỗi bìa, `ket_qua.txt` ghi văn bản OCR, từ khóa KeyBERT, link đứng đầu và tối đa 5 ứng viên được xếp hạng từ toàn bộ pool (tối đa 18 URL duy nhất). Mỗi link có điểm, nhóm, nguồn, query và mô tả; giao diện cũng hiển thị các thông tin này. Nếu chỉ tìm được dưới 5 URL hợp lệ, tất cả kết quả hiện có vẫn được giữ lại và ghi số lượng thiếu trong ghi chú. Log ghi số URL mới, số lần truy vấn và trạng thái (thiếu cấu hình, rỗng, lỗi mạng/giới hạn tần suất) của từng nguồn cùng tổng pool. Khi tiêu đề yếu hoặc pool còn ít, app thử thêm query từ keyword OCR và query văn bản ngắn; cache SQLite vẫn được tra trước khi gọi mạng. Các nguồn tìm kiếm có thể giới hạn tần suất; OCR cũng có thể nhầm chữ nếu bìa quá mờ, nhỏ hoặc chụp nghiêng nhiều. Hãy mở link để xác nhận đúng tên sách. Xoay bìa 90/270 độ được thử lại khi lượt OCR đầu tiên nhận ra quá ít chữ.
 
 File `ket_qua.txt` được tạo tự động khi xử lý xong. Các gói thư viện và mô hình được cài đặt hoặc tải riêng, không nằm trong các file của dự án. PDF `anh.pdf` là dữ liệu đầu vào cục bộ và không được đưa vào Git; khi clone dự án, hãy tải PDF lên giao diện hoặc cung cấp đường dẫn PDF khi chạy terminal.

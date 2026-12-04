@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 from multiprocessing.connection import Connection
 
 try:
@@ -54,10 +54,10 @@ _SEMANTIC_MODEL_FAILED = False
 _KEYBERT_MODEL = None
 _KEYBERT_INIT_FAILED = False
 _KEYBERT_INIT_ERROR = ""
-_GOOGLE_SEARCH_LAST_REQUEST_AT = 0.0
-_DEFAULT_GOOGLE_CSE_API_KEY = ""
-_DEFAULT_GOOGLE_CSE_ID = ""
 _LOGGING_CONFIGURED = False
+_TARGET_CANDIDATE_POOL = 18
+_TOP_LINKS_LIMIT = 5
+_SOURCE_FAILURE_STREAK_LIMIT = 2
 
 
 def configure_logging() -> None:
@@ -117,77 +117,71 @@ def _log_step(message: str, *args: object) -> None:
     _LOGGER.info(message, *args)
 
 
-def _wait_for_google_search_slot(min_interval: float = 2.0) -> None:
-    """Space uncached Google HTML searches to reduce request bursts."""
-    global _GOOGLE_SEARCH_LAST_REQUEST_AT
-    elapsed = time.monotonic() - _GOOGLE_SEARCH_LAST_REQUEST_AT
-    if elapsed < min_interval:
-        time.sleep(min_interval - elapsed)
-    _GOOGLE_SEARCH_LAST_REQUEST_AT = time.monotonic()
-
-
-def _google_search_config_path() -> Path:
+def _searxng_config_path() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        return Path(local_app_data) / "TimSachTuAnhBia" / "google_search_config.json"
-    return Path.home() / ".tim_sach_tu_anh_bia" / "google_search_config.json"
+        return Path(local_app_data) / "TimSachTuAnhBia" / "searxng_config.json"
+    return Path.home() / ".tim_sach_tu_anh_bia" / "searxng_config.json"
 
 
-def _normalize_google_cse_id(value: str) -> str:
-    """Accept a bare cx value or a pasted Google embed/search URL."""
-    value = value.strip()
-    if not value:
+def _normalize_searxng_url(value: str) -> str:
+    """Normalize an HTTP(S) SearXNG instance URL, optionally ending in /search."""
+    if not isinstance(value, str) or not value.strip():
         return ""
-    if any(char.isspace() for char in value) or "cx=" in value.casefold():
-        match = re.search(r"\bcx\s*=\s*[\"']?([A-Za-z0-9_.:-]+)", value, re.I)
-        return match.group(1).rstrip(".;,)") if match else ""
-    return value if re.fullmatch(r"[A-Za-z0-9_.:-]+", value) else ""
-
-
-def google_search_configured() -> bool:
-    """Whether Google Custom Search credentials are available locally."""
-    if (
-        os.environ.get("GOOGLE_CSE_API_KEY", _DEFAULT_GOOGLE_CSE_API_KEY)
-        and _normalize_google_cse_id(
-            os.environ.get("GOOGLE_CSE_ID", _DEFAULT_GOOGLE_CSE_ID)
-        )
-    ):
-        return True
     try:
-        config = json.loads(_google_search_config_path().read_text(encoding="utf-8"))
-        return bool(config.get("api_key") and _normalize_google_cse_id(config.get("search_engine_id", "")))
+        parsed = urlparse(value.strip())
+        if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
+            return ""
+        path = parsed.path.rstrip("/")
+        if path.casefold().endswith("/search"):
+            path = path[:-len("/search")].rstrip("/")
+        return urlunparse((
+            parsed.scheme.casefold(),
+            parsed.netloc,
+            path,
+            "",
+            "",
+            "",
+        ))
+    except ValueError:
+        return ""
+
+
+def _searxng_base_url() -> str:
+    for variable in ("SEARXNG_URL", "SEARXNG_BASE_URL"):
+        configured_url = os.environ.get(variable, "").strip()
+        if configured_url:
+            return _normalize_searxng_url(configured_url)
+    try:
+        config = json.loads(_searxng_config_path().read_text(encoding="utf-8"))
+        return _normalize_searxng_url(config.get("base_url", ""))
     except (OSError, ValueError, AttributeError):
-        return False
+        return ""
 
 
-def configure_google_search(api_key: str, search_engine_id: str) -> None:
-    """Save the user's Google API credentials in their local app data folder."""
-    normalized_cse_id = _normalize_google_cse_id(search_engine_id)
-    if not api_key.strip() or not normalized_cse_id:
-        raise ValueError("Cần nhập cả API Key và Search Engine ID (cx).")
-    path = _google_search_config_path()
+def searxng_configured() -> bool:
+    """Whether a valid SearXNG base URL is available locally."""
+    return bool(_searxng_base_url())
+
+
+def configure_searxng(base_url: str) -> None:
+    """Save the user's SearXNG base URL in their local app data folder."""
+    normalized_url = _normalize_searxng_url(base_url)
+    if not normalized_url:
+        raise ValueError("Cần nhập URL SearXNG hợp lệ bắt đầu bằng http:// hoặc https://.")
+    path = _searxng_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "api_key": api_key.strip(),
-        "search_engine_id": normalized_cse_id,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _google_search_credentials() -> tuple[str, str]:
-    api_key = os.environ.get("GOOGLE_CSE_API_KEY", _DEFAULT_GOOGLE_CSE_API_KEY)
-    engine_id = _normalize_google_cse_id(
-        os.environ.get("GOOGLE_CSE_ID", _DEFAULT_GOOGLE_CSE_ID)
+    path.write_text(
+        json.dumps({"base_url": normalized_url}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
-    if api_key and engine_id:
-        return api_key, engine_id
-    try:
-        config = json.loads(_google_search_config_path().read_text(encoding="utf-8"))
-        return (
-            api_key or config.get("api_key", ""),
-            engine_id or _normalize_google_cse_id(config.get("search_engine_id", "")),
-        )
-    except (OSError, ValueError, AttributeError):
-        return api_key, engine_id
+
+
+def _simplify_search_query(query: str) -> str:
+    """Remove Boolean operators and grouping syntax for fallback web queries."""
+    simplified = re.sub(r'["()]', " ", query)
+    simplified = re.sub(r"\b(?:OR|AND|NOT)\b", " ", simplified, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", simplified).strip()
 _SEARCH_CACHE_PATH: Path | None = None
 _SEARCH_CACHE_TTL_SECONDS = 14 * 24 * 60 * 60
 _EASYOCR_READER = None
@@ -234,6 +228,26 @@ class OCRLine:
     @property
     def center_x(self) -> float:
         return (self.left + self.right) / 2
+
+
+@dataclass(frozen=True)
+class CoverSignals:
+    line_count: int
+    mean_confidence: float
+    long_tokens: tuple[str, ...]
+    isolated_character_count: int
+    has_low_confidence: bool
+    has_fragmentation: bool
+    has_layout_anomaly: bool
+
+    @property
+    def has_anomaly(self) -> bool:
+        return bool(
+            self.long_tokens
+            or self.has_low_confidence
+            or self.has_fragmentation
+            or self.has_layout_anomaly
+        )
 
 
 @dataclass
@@ -881,11 +895,82 @@ def _looks_vietnamese(value: str) -> bool:
     return any(term in words for term in ("sach", "tac", "gia", "nxb", "viet", "dich"))
 
 
-def _text_variants(value: str) -> list[str]:
-    """Return the OCR spelling and its accent-folded form, without duplicates."""
+_FUSED_TOKEN_WORDS = frozenset("""
+    a an and are as at be book books but by code day do for from great he her
+    his history in into is it life little love man new not of old on one or
+    our out prince story the their them there this to up via war we with world
+    ban cam chinh chu cong con cua cuon dac dan doi du duong gia hanh hay hoa
+    hoc khong kim la lam mat mot nam nha nhan nhat nguoi phuc sach song tac
+    tam thanh tre tuoi toi
+    tong truyen va van viet vui xuat yeu
+""".split())
+
+
+def _split_fused_token_parts(token: str) -> list[str] | None:
+    letters = re.sub(r"[^\w]", "", token, flags=re.UNICODE)
+    if len(letters) < 7 or len(letters) > 36 or not letters.isalpha():
+        return None
+
+    camel_text = re.sub(
+        r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])",
+        " ",
+        token,
+    )
+    camel_parts = camel_text.split()
+    if 2 <= len(camel_parts) <= 4 and all(
+        part.isalpha() and len(part) >= 2 for part in camel_parts
+    ):
+        return camel_parts
+
+    folded = _fold_cover_text(token).casefold()
+    paths: list[list[tuple[tuple[int, int], ...]]] = [
+        [] for _ in range(len(folded) + 1)
+    ]
+    paths[0] = [()]
+    for end in range(1, len(folded) + 1):
+        for start in range(max(0, end - 12), end - 1):
+            word = folded[start:end]
+            if word not in _FUSED_TOKEN_WORDS:
+                continue
+            for prefix in paths[start]:
+                if len(prefix) < 4:
+                    paths[end].append((*prefix, (start, end)))
+                    if len(paths[end]) == 2:
+                        break
+            if len(paths[end]) == 2:
+                break
+
+    if len(paths[-1]) != 1 or not 2 <= len(paths[-1][0]) <= 4:
+        return None
+    return [token[start:end] for start, end in paths[-1][0]]
+
+
+def _split_fused_token(token: str) -> str | None:
+    parts = _split_fused_token_parts(token)
+    return " ".join(parts) if parts else None
+
+
+def _split_fused_text(value: str) -> str | None:
+    normalized = _normalize_ocr_text(value)
+    pieces = re.split(r"([^\W_]+)", normalized, flags=re.UNICODE)
+    for index in range(1, len(pieces), 2):
+        split_token = _split_fused_token(pieces[index])
+        if split_token:
+            pieces[index] = split_token
+            return _normalize_ocr_text("".join(pieces))
+    return None
+
+
+def _text_variants(value: str, *, include_fused: bool = False) -> list[str]:
+    """Return the OCR spelling, accent fold, and an optional safe split variant."""
     normalized = _normalize_ocr_text(value)
     variants: list[str] = []
-    for candidate in (normalized, _fold_cover_text(normalized)):
+    candidates = [normalized, _fold_cover_text(normalized)]
+    if include_fused:
+        split = _split_fused_text(normalized)
+        if split:
+            candidates.extend((split, _fold_cover_text(split)))
+    for candidate in candidates:
         candidate = _normalize_ocr_text(candidate)
         if candidate and candidate.casefold() not in {item.casefold() for item in variants}:
             variants.append(candidate)
@@ -894,8 +979,9 @@ def _text_variants(value: str) -> list[str]:
 
 _COVER_NOISE_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r"\b(tai\s+ban|lan\s+thu|nxb|nha\s+xuat\s+ban|ban\s+quyen|isbn|gia\s+bia|tu\s+sach)\b",
-    r"\b(best\s*seller|international\s+bestseller|new\s+york\s+times|ban\s+chay|giai\s+thuong|loi\s+tua|nguoi\s+dich|dich\s+gia|special\s+edition|illustrated\s+edition)\b",
-    r"^(tac\s+gia|author|written\s+by|translated\s+by|by)\b",
+    r"\b(best\s*seller|international|new\s+york\s+times|ban\s+chay|giai\s+thuong|loi\s+tua|nguoi\s+dich|dich\s+gia|special\s+edition|illustrated\s+edition)\b",
+    r"^(tac\s+gia|author|written\s+by|translated\s+by|dich|by)\b",
+    r"^(new|edition|best|seller|series|vol(?:ume)?|international)$",
 ))
 
 _PUBLISHER_PREFIX = re.compile(r"^(?:nxb\b|nha\s+xuat\s+ban\b)\s*[:\-]?\s*", re.I)
@@ -942,16 +1028,142 @@ def _is_edge_line(line: OCRLine, min_top: float, max_bottom: float) -> bool:
     return line.top <= min_top + edge_band or line.bottom >= max_bottom - edge_band
 
 
+_AUTHOR_LABEL_PATTERN = re.compile(
+    r"^\s*(?:tác\s+giả|tac\s+gia|dịch\s+giả|dich\s+gia|người\s+dịch|"
+    r"nguoi\s+dich|author|written\s+by|translated\s+by|translator|by)\b"
+    r"\s*[:\-]?\s*",
+    re.IGNORECASE,
+)
+_AUTHOR_LEADING_CONNECTORS = frozenset({
+    "and", "or", "with", "of", "the", "edition", "series", "vol", "volume",
+    "dich", "translated", "new", "best", "seller",
+})
+
+
+def _clean_author_candidate(text: str) -> str:
+    normalized = _normalize_ocr_text(text)
+    normalized = _AUTHOR_LABEL_PATTERN.sub("", normalized, count=1).strip()
+    if (
+        not normalized
+        or re.match(r"^\s*[&/+—–-]", normalized)
+        or _is_cover_noise(normalized)
+    ):
+        return ""
+    first_word = re.findall(r"[\w'-]+", normalized, flags=re.UNICODE)
+    if not first_word or _fold_cover_text(first_word[0]) in _AUTHOR_LEADING_CONNECTORS:
+        return ""
+    return normalized
+
+
+_TITLE_CONNECTOR_WORDS = frozenset("""
+    a an and as at but by for from in into nor of off on onto or out over the
+    to up via with yet la cua va voi mot cac nhung cua
+""".split())
+
+
+def _is_title_connector_line(text: str) -> bool:
+    words = re.findall(r"[\w'-]+", _fold_cover_text(text), flags=re.UNICODE)
+    return 1 <= len(words) <= 3 and all(
+        word in _TITLE_CONNECTOR_WORDS for word in words
+    )
+
+
+def _analyze_cover_signals(lines: list[OCRLine]) -> CoverSignals:
+    text_lines = [
+        line for line in lines
+        if line.height > 0 and _normalize_ocr_text(line.text)
+    ]
+    tokens = [
+        token
+        for line in text_lines
+        for token in re.findall(r"[^\W\d_]+", line.text, flags=re.UNICODE)
+    ]
+    long_tokens = tuple(dict.fromkeys(token for token in tokens if len(token) >= 10))
+    isolated_characters = sum(1 for token in tokens if len(token) == 1)
+    mean_confidence = (
+        sum(line.confidence for line in text_lines) / len(text_lines)
+        if text_lines else 0.0
+    )
+    max_height = max((line.height for line in text_lines), default=0.0)
+    content_lines = [
+        line for line in text_lines
+        if not _is_cover_noise(line.text) and not _publisher_from_line(line.text)
+    ]
+    large_lines = [
+        line for line in content_lines
+        if max_height > 0 and line.height >= max_height * 0.78
+    ]
+    has_layout_anomaly = False
+    for connector in content_lines:
+        if not _is_title_connector_line(connector.text):
+            continue
+        if max_height <= 0 or not 0.30 <= connector.height / max_height < 0.78:
+            continue
+        connector_width = max(1.0, connector.right - connector.left)
+        for anchor in large_lines:
+            if anchor is connector:
+                continue
+            anchor_width = max(1.0, anchor.right - anchor.left)
+            vertical_gap = max(
+                0.0,
+                max(anchor.top, connector.top) - min(anchor.bottom, connector.bottom),
+            )
+            horizontally_aligned = abs(anchor.center_x - connector.center_x) <= max(
+                anchor_width * 0.65,
+                connector_width * 1.6,
+            )
+            if (
+                vertical_gap <= max(anchor.height, connector.height) * 1.3
+                and horizontally_aligned
+            ):
+                has_layout_anomaly = True
+                break
+        if has_layout_anomaly:
+            break
+
+    return CoverSignals(
+        line_count=len(text_lines),
+        mean_confidence=mean_confidence,
+        long_tokens=long_tokens,
+        isolated_character_count=isolated_characters,
+        has_low_confidence=bool(text_lines and mean_confidence < 0.58),
+        has_fragmentation=bool(len(text_lines) <= 4 and isolated_characters >= 3),
+        has_layout_anomaly=has_layout_anomaly,
+    )
+
+
+def _log_cover_signals(signals: CoverSignals) -> None:
+    if signals.has_anomaly:
+        _log_step(
+            "OCR anomaly signals: lines=%d, mean confidence=%.2f, long tokens=%d, "
+            "isolated characters=%d, layout=%s.",
+            signals.line_count,
+            signals.mean_confidence,
+            len(signals.long_tokens),
+            signals.isolated_character_count,
+            signals.has_layout_anomaly,
+        )
+
+
 def _extract_cover_fields(
     lines: list[OCRLine],
+    signals: CoverSignals | None = None,
+    *,
+    allow_layout_fallback: bool = True,
 ) -> tuple[str, str, str]:
     """Extract title, author, and publisher separately using text and geometry."""
+    if signals is None and allow_layout_fallback:
+        signals = _analyze_cover_signals(lines)
     publishers: list[str] = []
     for line in lines:
         publisher = _publisher_from_line(line.text)
         if publisher and line.text not in publishers:
             publishers.append(line.text)
     publisher = " / ".join(publishers)
+    author_label_lines = [
+        line for line in lines
+        if line.height > 0 and _AUTHOR_LABEL_PATTERN.match(line.text)
+    ]
     usable = [
         line for line in lines
         if line.height > 0 and not _is_cover_noise(line.text) and not _publisher_from_line(line.text)
@@ -1016,6 +1228,59 @@ def _extract_cover_fields(
     if anchor not in title_lines:
         title_lines.append(anchor)
     title_lines = sorted(title_lines, key=lambda line: (line.top, line.left))[:3]
+    if word_count(anchor) == 1:
+        title_fragment_lines = list(title_lines)
+        anchor_width = max(1.0, anchor.right - anchor.left)
+        for line in usable:
+            if line in title_fragment_lines or word_count(line) != 1:
+                continue
+            height_ratio = line.height / max(anchor.height, 1.0)
+            if not 0.55 <= height_ratio <= 1.25:
+                continue
+            vertical_gap = max(
+                0.0,
+                max(anchor.top, line.top) - min(anchor.bottom, line.bottom),
+            )
+            line_width = max(1.0, line.right - line.left)
+            if (
+                vertical_gap <= max(anchor.height, line.height) * 1.5
+                and abs(line.center_x - anchor.center_x)
+                <= max(anchor_width, line_width) * 1.2
+            ):
+                title_fragment_lines.append(line)
+        if len(title_fragment_lines) >= 2:
+            title_lines = sorted(
+                title_fragment_lines,
+                key=lambda line: (line.top, line.left),
+            )[:4]
+    if allow_layout_fallback and signals and signals.has_layout_anomaly:
+        title_line_ids = {id(line) for line in title_lines}
+        connector_candidates: list[tuple[float, OCRLine]] = []
+        for line in usable:
+            if (
+                id(line) in title_line_ids
+                or not _is_title_connector_line(line.text)
+                or not anchor.height * 0.30 <= line.height < anchor.height * 0.78
+            ):
+                continue
+            vertical_gap = min(
+                max(0.0, max(line.top, title_line.top) - min(line.bottom, title_line.bottom))
+                for title_line in title_lines
+            )
+            horizontal_distance = min(
+                abs(line.center_x - title_line.center_x) for title_line in title_lines
+            )
+            if (
+                vertical_gap <= max(anchor.height, line.height) * 1.3
+                and horizontal_distance <= max(anchor.right - anchor.left, line.right - line.left) * 0.8
+            ):
+                connector_candidates.append((vertical_gap, line))
+        if connector_candidates:
+            connector_candidates.sort(key=lambda pair: (pair[0], -pair[1].confidence))
+            title_lines = sorted(
+                [*title_lines, *(line for _, line in connector_candidates[:2])],
+                key=lambda line: (line.top, line.left),
+            )[:4]
     title = " ".join(line.text for line in title_lines)
     title_top = min(line.top for line in title_lines)
     title_bottom = max(line.bottom for line in title_lines)
@@ -1023,20 +1288,27 @@ def _extract_cover_fields(
     title_center_x = sum(line.center_x for line in title_lines) / len(title_lines)
     title_ids = {id(line) for line in title_lines}
 
-    author_candidates: list[tuple[float, OCRLine]] = []
+    author_candidates: list[tuple[float, str]] = []
+    author_source_lines = [*usable, *author_label_lines]
     slogan_words = {
         "novel", "story", "edition", "series", "volume", "vol", "bestseller",
         "best", "selling", "inspiring", "award", "winning", "tac", "pham",
         "truyen", "sach", "loi", "tua", "dich", "gia",
     }
-    for line in usable:
+    for line in author_source_lines:
         if id(line) in title_ids:
             continue
-        ratio = line.height / max(title_height, 1.0)
-        if not 0.25 <= ratio <= 0.88 or _is_cover_noise(line.text):
+        is_labelled = bool(_AUTHOR_LABEL_PATTERN.match(line.text))
+        candidate_text = _clean_author_candidate(line.text)
+        if not candidate_text:
             continue
-        words = re.findall(r"[\w'-]+", line.text, flags=re.UNICODE)
-        if not 2 <= len(words) <= 5:
+        ratio = line.height / max(title_height, 1.0)
+        if not 0.25 <= ratio <= 0.88 or (
+            _is_cover_noise(line.text) and not is_labelled
+        ):
+            continue
+        words = re.findall(r"[\w'-]+", candidate_text, flags=re.UNICODE)
+        if not (2 <= len(words) <= 5 or (is_labelled and len(words) == 1)):
             continue
         folded_words = {_fold_cover_text(word) for word in words}
         if folded_words & slogan_words:
@@ -1054,9 +1326,105 @@ def _extract_cover_fields(
         confidence_bonus = line.confidence * 0.05
         proximity_bonus = 0.2 if near_title else 0.0
         name_bonus = 0.2 if initials_are_names else 0.0
-        author_candidates.append((ratio + proximity_bonus + name_bonus + confidence_bonus, line))
+        label_bonus = 0.25 if is_labelled else 0.0
+        author_candidates.append((
+            ratio + proximity_bonus + name_bonus + label_bonus + confidence_bonus,
+            candidate_text,
+        ))
 
-    author = max(author_candidates, key=lambda pair: pair[0])[1].text if author_candidates else ""
+    single_name_lines: list[tuple[OCRLine, str, float]] = []
+    for line in author_source_lines:
+        if id(line) in title_ids or _AUTHOR_LABEL_PATTERN.match(line.text):
+            continue
+        candidate_text = _clean_author_candidate(line.text)
+        words = re.findall(r"[\w'-]+", candidate_text, flags=re.UNICODE)
+        ratio = line.height / max(title_height, 1.0)
+        if (
+            len(words) == 1
+            and len(words[0]) >= 3
+            and words[0][:1].isupper()
+            and 0.25 <= ratio <= 0.65
+            and line.confidence >= 0.55
+        ):
+            single_name_lines.append((line, candidate_text, ratio))
+    single_name_lines.sort(key=lambda item: (item[0].top, item[0].left))
+    for index, (first_line, first_name, first_ratio) in enumerate(single_name_lines):
+        group = [(first_line, first_name, first_ratio)]
+        for line, name, ratio in single_name_lines[index + 1:]:
+            previous = group[-1][0]
+            height_ratio = line.height / max(previous.height, 1.0)
+            vertical_gap = max(
+                0.0,
+                max(previous.top, line.top) - min(previous.bottom, line.bottom),
+            )
+            previous_width = max(1.0, previous.right - previous.left)
+            line_width = max(1.0, line.right - line.left)
+            if (
+                0.70 <= height_ratio <= 1.40
+                and vertical_gap <= max(previous.height, line.height) * 1.5
+                and abs(previous.center_x - line.center_x)
+                <= max(previous_width, line_width) * 2.0
+            ):
+                group.append((line, name, ratio))
+            if len(group) == 3:
+                break
+        if len(group) >= 2:
+            grouped_author = " ".join(name for _, name, _ in group)
+            grouped_score = (
+                sum(ratio for _, _, ratio in group) / len(group)
+                + 0.25
+                + sum(line.confidence for line, _, _ in group) / len(group) * 0.05
+            )
+            author_candidates.append((grouped_score, grouped_author))
+
+    author = max(author_candidates, key=lambda pair: pair[0])[1] if author_candidates else ""
+    author_has_fused_token = any(
+        len(token) >= 10 for token in re.findall(r"[^\W\d_]+", author, re.UNICODE)
+    )
+    author_fallback_signal = bool(
+        signals
+        and (
+            author_has_fused_token
+            or (
+                not author
+                and (
+                    signals.has_low_confidence
+                    or signals.has_fragmentation
+                    or signals.has_layout_anomaly
+                )
+            )
+        )
+    )
+    if allow_layout_fallback and signals and author_fallback_signal:
+        boundary_names: list[tuple[float, str]] = []
+        cover_span = max(1.0, max_bottom - min_top)
+        for line in usable:
+            if id(line) in title_ids or _is_cover_noise(line.text):
+                continue
+            name_text = line.text
+            name_words = re.findall(r"[\w'-]+", name_text, flags=re.UNICODE)
+            if len(name_words) == 1 and signals.long_tokens:
+                name_text = _split_fused_text(name_text) or name_text
+                name_words = re.findall(r"[\w'-]+", name_text, flags=re.UNICODE)
+            at_boundary = (
+                line.top <= min_top + cover_span * 0.18
+                or line.bottom >= max_bottom - cover_span * 0.18
+            )
+            if (
+                not at_boundary
+                or not 2 <= len(name_words) <= 4
+                or not all(word[:1].isupper() for word in name_words)
+                or not 0.20 <= line.height / max(title_height, 1.0) <= 1.0
+                or line.confidence < 0.50
+            ):
+                continue
+            boundary_names.append((line.confidence, name_text))
+        boundary_names.sort(reverse=True)
+        if boundary_names and (
+            len(boundary_names) == 1
+            or boundary_names[0][0] - boundary_names[1][0] >= 0.12
+        ):
+            author = boundary_names[0][1]
     return title, author, publisher
 
 
@@ -1205,13 +1573,240 @@ def _ocr_page(
     return lines
 
 
-def _extract_keywords(text: str) -> tuple[list[str], object | None]:
+def _has_vietnamese_keyword_context(value: str) -> bool:
+    folded = _fold_cover_text(value)
+    return _looks_vietnamese(value) or bool(
+        re.search(r"\b(haynhat|thanhcong|cuonsach)\b", folded)
+    )
+
+
+def _clean_text_for_keywords(
+    text: str,
+    lines: list[OCRLine] | None = None,
+) -> str:
+    """Remove cover noise and repair common fused or mojibake OCR tokens."""
+    source_lines = (
+        [line.text for line in lines]
+        if lines is not None
+        else text.splitlines()
+    )
+    if not source_lines and text.strip():
+        source_lines = [text]
+
+    source_text = " ".join((text, *source_lines))
+    vietnamese_context = _has_vietnamese_keyword_context(source_text)
+    mojibake_map = str.maketrans({
+        "ö": "ơ", "Ö": "Ơ", "ä": "a", "Ä": "A", "ü": "u", "Ü": "U",
+    })
+    cleaned_lines: list[str] = []
+    for source_line in source_lines:
+        line = _normalize_ocr_text(source_line)
+        if not line or _is_cover_noise(line) or _publisher_from_line(line):
+            continue
+        if vietnamese_context:
+            line = line.translate(mojibake_map)
+
+        words: list[str] = []
+        for token in re.findall(r"[^\W_]+", line, flags=re.UNICODE):
+            if len(token) <= 1:
+                continue
+            words.extend(_split_fused_token_parts(token) or [token])
+        if words:
+            cleaned_lines.append(" ".join(words))
+    return " ".join(cleaned_lines)
+
+
+_KEYWORD_EDGE_STOPWORDS = frozenset("""
+    a an the and or but if while as at by for from in into of on onto to up
+    with without about after before between through under over is are was were
+    be been being this that these those it its they their them he she his her
+    va la cua cho voi tu trong tren duoi mot nhung cac nhieu da dang duoc se
+    khong khi tai den ve co de nhung nay do voi cung cua nhung rat hon
+""".split())
+
+
+def _postprocess_keybert_keywords(
+    extracted: list[tuple[str, float]],
+    title: str = "",
+    author: str = "",
+) -> list[str]:
+    candidates: list[tuple[bool, float, float, int, str, str]] = []
+    metadata = [
+        _fold_cover_text(value).casefold()
+        for value in (title, author)
+        if value.strip()
+    ]
+    for index, (phrase, score) in enumerate(extracted):
+        normalized = _normalize_ocr_text(phrase)
+        tokens = re.findall(r"[\w'-]+", normalized, flags=re.UNICODE)
+        if not tokens:
+            continue
+        folded_tokens = [_fold_cover_text(token).casefold() for token in tokens]
+        folded_phrase = " ".join(folded_tokens)
+        metadata_score = max(
+            (
+                fuzz.token_set_ratio(folded_phrase, value)
+                for value in metadata
+            ),
+            default=0.0,
+        )
+        metadata_exactness = max(
+            (fuzz.ratio(folded_phrase, value) for value in metadata),
+            default=0.0,
+        )
+        if (
+            (folded_tokens[0] in _KEYWORD_EDGE_STOPWORDS
+             or folded_tokens[-1] in _KEYWORD_EDGE_STOPWORDS)
+            and metadata_score < 85
+        ):
+            continue
+        candidates.append((
+            metadata_score >= 85,
+            metadata_exactness,
+            float(score),
+            index,
+            normalized,
+            folded_phrase,
+        ))
+
+    candidates.sort(
+        key=lambda item: (item[0], item[1], item[2], -item[3]),
+        reverse=True,
+    )
+    keywords: list[str] = []
+    folded_keywords: list[str] = []
+    for _, _, _, _, phrase, folded_phrase in candidates:
+        if any(
+            fuzz.token_set_ratio(folded_phrase, existing) >= 85
+            for existing in folded_keywords
+        ):
+            continue
+        keywords.append(phrase)
+        folded_keywords.append(folded_phrase)
+        if len(keywords) == 8:
+            break
+    return keywords
+
+
+def _build_cover_keywords(
+    title: str,
+    author: str,
+    publisher: str,
+    lines: list[OCRLine],
+    signals: CoverSignals,
+    keybert_callback: Callable[[], list[str]] | None = None,
+) -> list[str]:
+    """Build dependable OCR keywords first, then optionally enrich them with KeyBERT."""
+    candidates: list[str] = []
+    for value in (title, _split_fused_text(title) or "", author,
+                  _split_fused_text(author) or "", publisher):
+        if value.strip():
+            candidates.append(value)
+
+    for line in lines:
+        phrase = _normalize_ocr_text(line.text)
+        if (
+            line.confidence < 0.35
+            or not phrase
+            or _is_cover_noise(phrase)
+            or _publisher_from_line(phrase)
+        ):
+            continue
+        words = re.findall(r"[\w'-]+", phrase, flags=re.UNICODE)
+        if not 2 <= len(words) <= 6:
+            continue
+        name_run: list[str] = []
+        for word in words:
+            if word[:1].isupper():
+                name_run.append(word)
+            else:
+                if 2 <= len(name_run) <= 6:
+                    candidates.append(" ".join(name_run))
+                name_run = []
+        if 2 <= len(name_run) <= 6:
+            candidates.append(" ".join(name_run))
+
+    core_keywords: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        normalized = _normalize_ocr_text(candidate)
+        folded = _fold_cover_text(normalized).casefold()
+        if normalized and folded and folded not in seen:
+            core_keywords.append(normalized)
+            seen.add(folded)
+            if len(core_keywords) == 12:
+                break
+
+    if not core_keywords:
+        for line in lines:
+            phrase = _normalize_ocr_text(line.text)
+            if (
+                line.confidence < 0.35
+                or not phrase
+                or _is_cover_noise(phrase)
+                or _publisher_from_line(phrase)
+            ):
+                continue
+            words = [
+                word for word in re.findall(r"[\w'-]+", phrase, flags=re.UNICODE)
+                if len(word) > 1
+            ]
+            if not 2 <= len(words) <= 6:
+                continue
+            candidate = " ".join(words)
+            folded = _fold_cover_text(candidate).casefold()
+            if folded and folded not in seen:
+                core_keywords.append(candidate)
+                seen.add(folded)
+                if len(core_keywords) == 12:
+                    break
+
+    if keybert_callback is not None and core_keywords and (
+        len(core_keywords) < 3 or signals.has_anomaly
+    ):
+        _log_step(
+            "Enriching %d OCR keyword phrase(s) with KeyBERT.",
+            len(core_keywords),
+        )
+        keybert_keywords = _postprocess_keybert_keywords(
+            [(candidate, 0.0) for candidate in keybert_callback()],
+            title,
+            author,
+        )
+        for candidate in keybert_keywords:
+            normalized = _normalize_ocr_text(candidate)
+            folded = _fold_cover_text(normalized).casefold()
+            fuzzy_duplicate = any(
+                fuzz.token_set_ratio(
+                    folded,
+                    _fold_cover_text(existing).casefold(),
+                ) >= 85
+                for existing in core_keywords
+            )
+            if normalized and folded and folded not in seen and not fuzzy_duplicate:
+                core_keywords.append(normalized)
+                seen.add(folded)
+                if len(core_keywords) == 16:
+                    break
+
+    return core_keywords
+
+
+def _extract_keywords(
+    text: str,
+    lines: list[OCRLine] | None = None,
+    title: str = "",
+    author: str = "",
+) -> tuple[list[str], object | None]:
     global _KEYBERT_MODEL, _KEYBERT_INIT_FAILED, _KEYBERT_INIT_ERROR
-    if not _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False):
+    if not _env_enabled("TIMSACH_ENABLE_KEYBERT", default=True):
         return [], _KEYBERT_MODEL
-    clean_text = re.sub(r"\s+", " ", text).strip()
+    clean_text = _clean_text_for_keywords(text, lines)
     if not clean_text:
         return [], _KEYBERT_MODEL
+    if len(clean_text) > 2000:
+        _log_step("Truncating KeyBERT input from %d to 2000 characters.", len(clean_text))
+        clean_text = clean_text[:2000]
 
     model = _KEYBERT_MODEL
     if model is None:
@@ -1220,7 +1815,7 @@ def _extract_keywords(text: str) -> tuple[list[str], object | None]:
                 f"KeyBERT initialization previously failed: {_KEYBERT_INIT_ERROR}"
             )
         try:
-            _log_step("Initializing KeyBERT for fallback keyword extraction.")
+            _log_step("Initializing KeyBERT for supplementary keyword extraction.")
             from keybert import KeyBERT
 
             # Use a multilingual model because covers contain Vietnamese and English.
@@ -1237,11 +1832,11 @@ def _extract_keywords(text: str) -> tuple[list[str], object | None]:
                 f"KeyBERT initialization failed: {_KEYBERT_INIT_ERROR}"
             ) from exc
 
-    _log_step("Extracting fallback keywords.")
+    _log_step("Extracting supplementary KeyBERT keywords.")
     try:
         extracted = model.extract_keywords(
             clean_text,
-            keyphrase_ngram_range=(2, 5),
+            keyphrase_ngram_range=(1, 4),
             stop_words=None,
             top_n=8,
             use_mmr=True,
@@ -1250,7 +1845,7 @@ def _extract_keywords(text: str) -> tuple[list[str], object | None]:
     except Exception:
         _LOGGER.exception("KeyBERT keyword extraction failed.")
         raise
-    keywords = [phrase.strip() for phrase, _ in extracted if phrase.strip()]
+    keywords = _postprocess_keybert_keywords(extracted, title, author)
     return keywords, model
 
 
@@ -1524,7 +2119,7 @@ def _rank_grouped_search_results(
     author: str,
     cover_text: str,
 ) -> list[dict[str, str]]:
-    """Return relevant results grouped by link type, up to three per group."""
+    """Score the complete candidate pool and return the highest-ranked links."""
     if not results:
         return []
 
@@ -1532,32 +2127,49 @@ def _rank_grouped_search_results(
     eligible = [
         item for item in results
         if item.get("relevance_gate") == "pass"
-        and item.get("href")
+        and _is_valid_result_url(item.get("href", ""))
     ]
-    groups: dict[str, list[dict[str, str]]] = {
-        "ebook": [], "sales": [], "review": [], "other": [],
-    }
+    has_non_social_option = any(
+        not _is_social_url(item.get("href", ""), item.get("title", ""))
+        for item in eligible
+    )
     for item in eligible:
         category = item.get("link_category", "other")
-        if category not in groups:
-            category = "other"
-        item["link_category"] = category
-        groups[category].append(item)
-
-    ordered: list[dict[str, str]] = []
-    for category in ("ebook", "sales", "review", "other"):
-        ranked = sorted(
-            groups[category],
-            key=lambda item: (
-                float(item.get("final_score", item.get("book_match_score", "0"))),
-                float(item.get("book_match_score", "0")),
-            ),
-            reverse=True,
+        social_penalty = (
+            -0.10
+            if has_non_social_option
+            and _is_social_url(item.get("href", ""), item.get("title", ""))
+            else 0.0
         )
-        for group_rank, item in enumerate(ranked[:3], start=1):
-            item["group_rank"] = str(group_rank)
-            ordered.append(item)
+        item["category_priority_score"] = (
+            f"{float(item.get('category_priority_score', '0')) + social_penalty:.2f}"
+        )
+        item["final_score"] = (
+            f"{float(item.get('book_match_score', '0')) + float(item['category_priority_score']):.3f}"
+        )
+        item["link_category"] = category
+
+    ordered = sorted(
+        eligible,
+        key=lambda item: (
+            float(item.get("final_score", "0")),
+            float(item.get("book_match_score", "0")),
+        ),
+        reverse=True,
+    )[:_TOP_LINKS_LIMIT]
+    for rank, item in enumerate(ordered, start=1):
+        item["group_rank"] = str(rank)
     return ordered
+
+
+def _is_valid_result_url(url: str) -> bool:
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
 
 
 def _is_social_url(url: str, title: str = "") -> bool:
@@ -1582,6 +2194,14 @@ def _fuzzy_score(left: str, right: str) -> float:
     return max(token_score, partial_score) / 100.0
 
 
+def _token_overlap_score(left: str, right: str) -> float:
+    left_tokens = set(re.findall(r"[a-z0-9]+", _fold_cover_text(left)))
+    right_tokens = set(re.findall(r"[a-z0-9]+", _fold_cover_text(right)))
+    if not left_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / len(left_tokens)
+
+
 def _select_search_result(
     results: list[dict[str, str]], keywords: list[str], title: str, author: str,
     cover_text: str, _: int,
@@ -1592,16 +2212,29 @@ def _select_search_result(
     fuzzy_title_source = title or " ".join(keywords[:5]) or cover_text
     fuzzy_rows: list[tuple[float, float]] = []
     for item in results:
+        query_title = item.get("scoring_title") or fuzzy_title_source
+        query_author = item.get("scoring_author") or author
         result_title = item.get("canonical_title") or item.get("title", "")
         result_author = item.get("canonical_author", "")
         result_description = f"{result_title}. {result_author}. {item.get('body', '')}"
         author_source = result_author or result_description
+        category, _ = _link_category(item)
+        if category == "other":
+            folded_query_title = _fold_cover_text(query_title)
+            folded_result_title = _fold_cover_text(result_title)
+            title_score = (
+                fuzz.token_set_ratio(folded_query_title, folded_result_title) / 100.0
+                if folded_query_title.strip() and folded_result_title.strip()
+                else 0.0
+            )
+        else:
+            title_score = max(
+                _fuzzy_score(query_title, result_title),
+                _fuzzy_score(query_title, result_description),
+            )
         fuzzy_rows.append((
-            max(
-                _fuzzy_score(fuzzy_title_source, result_title),
-                _fuzzy_score(fuzzy_title_source, result_description),
-            ),
-            _fuzzy_score(author, author_source) if author else 0.0,
+            title_score,
+            _fuzzy_score(query_author, author_source) if query_author else 0.0,
         ))
 
     # Use semantics on ambiguous title matches or when title looks right but
@@ -1618,6 +2251,8 @@ def _select_search_result(
     for rank, item in enumerate(results, start=1):
         title_score, author_score = fuzzy_rows[rank - 1]
         semantic_score = semantic_scores[rank - 1]
+        query_title = item.get("scoring_title") or fuzzy_title_source
+        category, category_bonus = _link_category(item)
 
         # Title match is the base score. Author and semantic signals only add
         # support when they actually match; missing/misread author text cannot
@@ -1632,19 +2267,7 @@ def _select_search_result(
             score_weight += 0.10
         book_match_score = weighted_score / score_weight if score_weight else title_score
 
-        # Keep a modest title floor to reject unrelated devices/pages while
-        # accepting OCR variance, truncated web titles, and missing authors.
-        qualified = (
-            bool(title or keywords)
-            and title_score >= 0.30
-            and book_match_score >= 0.30
-            and not (
-                author
-                and item.get("canonical_author", "").strip()
-                and author_score < 0.62
-            )
-        )
-        category, category_bonus = _link_category(item)
+        qualified = _is_valid_result_url(item.get("href", ""))
         item["book_match_score"] = f"{book_match_score:.3f}"
         item["title_match_score"] = f"{title_score:.3f}"
         item["author_match_score"] = f"{author_score:.3f}"
@@ -1658,30 +2281,14 @@ def _select_search_result(
     if not eligible:
         return None
 
-    for book_score, category_bonus, item in eligible:
-        item["final_score"] = f"{book_score + category_bonus:.3f}"
-
-    # Prefer the highest available link category, then rank within it by
-    # book-match plus the explicit category bonus. Other relevant pages remain
-    # a final fallback and social links receive a small penalty when alternatives exist.
-    available_categories = {item[2]["link_category"] for item in eligible}
-    chosen_category = next((category for category in ("ebook", "sales", "review", "other")
-                            if category in available_categories), "other")
-    same_category = [item for item in eligible if item[2]["link_category"] == chosen_category]
-    has_non_social_option = any(
-        not _is_social_url(item[2].get("href", ""), item[2].get("title", ""))
-        for item in same_category
+    return max(
+        (item for _, _, item in eligible),
+        key=lambda item: (
+            float(item.get("book_match_score", "0"))
+            + float(item.get("category_priority_score", "0")),
+            float(item.get("book_match_score", "0")),
+        ),
     )
-    ranked: list[tuple[float, float, dict[str, str]]] = []
-    for book_score, category_bonus, item in same_category:
-        social_penalty = -0.10 if has_non_social_option and _is_social_url(
-            item.get("href", ""), item.get("title", "")
-        ) else 0.0
-        final_score = book_score + category_bonus + social_penalty
-        item["category_priority_score"] = f"{category_bonus + social_penalty:.2f}"
-        item["final_score"] = f"{final_score:.3f}"
-        ranked.append((final_score, book_score, item))
-    return max(ranked, key=lambda value: (value[0], value[1]))[2]
 
 
 def _correct_fields_from_search(
@@ -1697,11 +2304,29 @@ def _correct_fields_from_search(
         canonical_author = item.get("canonical_author", "").strip()
         if not canonical_title:
             continue
-        title_score = _fuzzy_score(title, canonical_title)
-        author_score = _fuzzy_score(author, canonical_author) if author and canonical_author else 0.0
-        if title_score < 0.58:
+        query_title = item.get("scoring_title") or title
+        query_author = item.get("scoring_author") or author
+        relaxed_query = item.get("query_tier") == "6"
+        category, _ = _link_category(item)
+        title_score = _fuzzy_score(query_title, canonical_title)
+        author_score = (
+            _fuzzy_score(query_author, canonical_author)
+            if query_author and canonical_author else 0.0
+        )
+        if (
+            title_score < (
+                0.68 if relaxed_query else (0.55 if category == "other" else 0.58)
+            )
+            or (
+                (relaxed_query or category == "other")
+                and _token_overlap_score(query_title, canonical_title)
+                < (0.67 if relaxed_query else 0.50)
+            )
+        ):
             continue
-        combined = 0.78 * title_score + (0.22 * author_score if canonical_author and author else 0.0)
+        combined = 0.78 * title_score + (
+            0.22 * author_score if canonical_author and query_author else 0.0
+        )
         candidates.append((combined, title_score, item))
     if not candidates:
         return title, author, publisher
@@ -1709,8 +2334,14 @@ def _correct_fields_from_search(
     _, title_score, best = max(candidates, key=lambda value: (value[0], value[1]))
     canonical_title = best.get("canonical_title", "").strip()
     canonical_author = best.get("canonical_author", "").strip()
-    corrected_title = canonical_title if title_score >= 0.68 else title
-    author_score = _fuzzy_score(author, canonical_author) if author and canonical_author else 0.0
+    corrected_title = canonical_title if title_score >= (
+        0.75 if best.get("query_tier") == "6" else 0.68
+    ) else title
+    query_author = best.get("scoring_author") or author
+    author_score = (
+        _fuzzy_score(query_author, canonical_author)
+        if query_author and canonical_author else 0.0
+    )
     corrected_author = (
         canonical_author
         if canonical_author and (
@@ -1726,6 +2357,7 @@ def _correct_fields_from_search(
 def _search_best_link(
     keywords: list[str], text: str, title: str = "", author: str = "",
     keyword_callback: Callable[[], list[str]] | None = None, publisher: str = "",
+    allow_fused_queries: bool = False,
 ) -> tuple[str, str, list[dict[str, str]], bool]:
     if not keywords and not title and not author and keyword_callback is None:
         return "", "Khong co du thong tin de tim kiem.", [], False
@@ -1740,10 +2372,17 @@ def _search_best_link(
         title_variants = _text_variants(title)
         author_variants = _text_variants(author) if author else [""]
         for title_variant in title_variants:
+            prefix = f'"{title_variant}"'
+            exact_queries.extend((
+                (1, f'{prefix} (ebook OR pdf OR epub)'),
+                (2, f'{prefix} (sách OR tiki OR fahasa)'),
+                (3, f'{prefix} (review OR "đánh giá")'),
+            ))
+        for title_variant in title_variants:
             for author_variant in author_variants:
-                exact_title = f'"{title_variant}"'
-                exact_author = f' "{author_variant}"' if author_variant else ""
-                prefix = f"{exact_title}{exact_author}"
+                if not author_variant:
+                    continue
+                prefix = f'"{title_variant}" "{author_variant}"'
                 exact_queries.extend((
                     (1, f'{prefix} (ebook OR pdf OR epub)'),
                     (2, f'{prefix} (sách OR tiki OR fahasa)'),
@@ -1770,16 +2409,121 @@ def _search_best_link(
         (tier, f"{query} {directional_suffix.get(tier, '')}".strip())
         for tier, query in exact_queries
     ]
-    cse_api_key, cse_id = _google_search_credentials()
-    cse_api_disabled = False
-    metadata_query = f"intitle:{title}" if title else ""
-    if metadata_query and author:
-        metadata_query += f" inauthor:{author}"
+    searxng_url = _searxng_base_url()
     seen_links: set[str] = set()
+    results_by_link: dict[str, dict[str, str]] = {}
     found_results: list[dict[str, str]] = []
     last_error = ""
     search_diagnostics: dict[str, str] = {}
     network_requested = False
+    queries_attempted: set[str] = set()
+    split_query_title = ""
+    split_query_author = ""
+    search_sources = ("SearXNG", "DuckDuckGo")
+    source_new_link_counts = {source: 0 for source in search_sources}
+    source_query_counts = {source: 0 for source in search_sources}
+    source_failure_streaks = {source: 0 for source in search_sources}
+    source_valid_url_counts = {source: 0 for source in search_sources}
+    source_empty_result_counts = {source: 0 for source in search_sources}
+    source_error_counts = {source: 0 for source in search_sources}
+    disabled_sources: set[str] = set()
+    source_status = {source: "not queried" for source in search_sources}
+    if not searxng_url:
+        disabled_sources.add("SearXNG")
+        source_status["SearXNG"] = "disabled: SearXNG URL is not configured or invalid"
+        search_diagnostics["SearXNG"] = source_status["SearXNG"]
+
+    def log_source_summary() -> None:
+        for source in search_sources:
+            _log_step(
+                "Search source %s: new_unique_links=%d, valid_urls_observed=%d, "
+                "empty_results=%d, errors=%d, queries=%d, status=%s.",
+                source,
+                source_new_link_counts[source],
+                source_valid_url_counts[source],
+                source_empty_result_counts[source],
+                source_error_counts[source],
+                source_query_counts[source],
+                source_status[source],
+            )
+        _log_step(
+            "Search candidate pool before ranking: %d unique URL(s), target=%d.",
+            len(found_results),
+            _TARGET_CANDIDATE_POOL,
+        )
+
+    def describe_source_failure(exc: Exception) -> str:
+        details = re.sub(r"\s+", " ", str(exc)).strip()[:160]
+        folded = details.casefold()
+        response = getattr(exc, "response", None)
+        if (
+            getattr(response, "status_code", None) in {401, 403}
+            or re.search(r"\b(?:http\s*)?(401|403)\b", folded)
+        ):
+            return f"authentication/authorization rejected ({details})"
+        if re.search(r"\b(429|rate.?limit|too many requests|throttl)", folded):
+            return f"rate limited ({details})"
+        if (
+            isinstance(exc, (TimeoutError, ConnectionError))
+            or any(token in type(exc).__name__.casefold() for token in ("timeout", "connection"))
+            or any(token in folded for token in ("timed out", "connection reset", "network"))
+        ):
+            return f"network/timeout error ({details or type(exc).__name__})"
+        return f"exception {type(exc).__name__} ({details})"
+
+    def query_searxng(active_query: str) -> list[dict[str, str]]:
+        language = "vi" if _looks_vietnamese(title or text) else "all"
+        with requests.get(
+            f"{searxng_url}/search",
+            params={
+                "q": active_query,
+                "format": "json",
+                "language": language,
+                "safesearch": "0",
+            },
+            headers={
+                "User-Agent": "TimSachTuAnhBia/1.0",
+                "Accept": "application/json",
+            },
+            timeout=15,
+        ) as response:
+            response.raise_for_status()
+            payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("SearXNG returned a non-object JSON response.")
+        return [
+            {
+                "title": item.get("title", ""),
+                "href": item.get("url") or item.get("href") or "",
+                "body": item.get("content") or item.get("snippet") or "",
+                "source": "SearXNG",
+                "query": active_query,
+            }
+            for item in payload.get("results", [])[:8]
+            if isinstance(item, dict)
+        ]
+
+    def query_ddgs(active_query: str) -> list[dict[str, str]]:
+        from ddgs import DDGS
+
+        searcher = DDGS(timeout=15)
+        results = searcher.text(
+            active_query,
+            max_results=6,
+            safesearch="off",
+            backend="auto",
+        )
+        return [
+            {
+                "title": item.get("title", ""),
+                "href": item.get("href") or item.get("url") or "",
+                "body": item.get("body", ""),
+                "source": "DuckDuckGo",
+                "query": active_query,
+            }
+            for item in results or []
+            if isinstance(item, dict)
+        ]
 
     def query_group(query_tier: int, query: str) -> str:
         if query_tier == 1:
@@ -1803,7 +2547,7 @@ def _search_best_link(
         )
 
     def run_queries(queries: list[tuple[int, str]]) -> tuple[str, str, list[dict[str, str]]] | None:
-        nonlocal last_error, network_requested, cse_api_disabled
+        nonlocal last_error, network_requested
 
         def choose_winner() -> tuple[str, str, list[dict[str, str]]] | None:
             ranked_results = grouped_results()
@@ -1816,164 +2560,98 @@ def _search_best_link(
                 ranked_results,
             )
 
+        def fetch_source(
+            source: str,
+            group: str,
+            active_query: str,
+        ) -> tuple[list[dict[str, str]], bool]:
+            nonlocal network_requested
+            cache_source = f"{group}:{source}"
+            cache_query = _normalize_search_query(active_query)
+            cached_results = _load_search_cache(cache_source, cache_query)
+            if cached_results is not None:
+                return cached_results, True
+
+            _log_step("Searching %s for: %s", source, active_query[:180])
+            network_requested = True
+            if source == "SearXNG":
+                return query_searxng(active_query), False
+            return query_ddgs(active_query), False
+
         for query_tier, query in queries:
+            if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                break
+            queries_attempted.add(_normalize_search_query(query))
             group = query_group(query_tier, query)
-            for source in ("Google Books", "Google Search", "Google CSE", "DuckDuckGo"):
+            for source in search_sources:
+                if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                    break
+                if source in disabled_sources:
+                    continue
                 try:
-                    if source == "Google CSE" and (
-                        not cse_api_key or not cse_id or cse_api_disabled
-                    ):
-                        continue
-                    provider_query = metadata_query if source == "Google Books" else query
-                    if source == "Google Books" and provider_query:
-                        provider_query = f"{provider_query} {group}"
-                    if source == "Google Books" and not provider_query:
-                        continue
-                    cache_source = f"{group}:{source}"
-                    cache_query = _normalize_search_query(provider_query)
-                    cached_results = _load_search_cache(cache_source, cache_query)
-                    from_cache = cached_results is not None
-                    tier_results = cached_results or []
-                    if not from_cache:
-                        _log_step(
-                            "Searching %s for: %s",
-                            source,
-                            provider_query[:180],
-                        )
-                        if source == "Google Books":
-                            network_requested = True
-                            params = {"q": provider_query, "maxResults": 5, "printType": "books"}
-                            if _looks_vietnamese(title or text):
-                                params["langRestrict"] = "vi"
-                            with requests.get(
-                                "https://www.googleapis.com/books/v1/volumes",
-                                params=params, timeout=15,
-                            ) as response:
-                                response.raise_for_status()
-                                payload = response.json()
-                            if not payload.get("items") and "langRestrict" in params:
-                                params.pop("langRestrict", None)
-                                with requests.get(
-                                    "https://www.googleapis.com/books/v1/volumes",
-                                    params=params, timeout=15,
-                                ) as response:
-                                    response.raise_for_status()
-                                    payload = response.json()
-                            for volume in payload.get("items", [])[:5]:
-                                info = volume.get("volumeInfo", {})
-                                href = info.get("infoLink", "")
-                                if not href:
-                                    continue
-                                book_title = info.get("title", "")
-                                authors = info.get("authors", [])
-                                body = " | ".join([
-                                    ", ".join(authors), info.get("publisher", ""),
-                                    info.get("description", "")[:500],
-                                ]).strip(" |")
-                                tier_results.append({
-                                    "title": book_title, "href": href, "body": body,
-                                    "source": source, "query": provider_query,
-                                    "canonical_title": book_title,
-                                    "canonical_author": ", ".join(authors),
-                                })
-                        elif source == "Google Search":
-                            from googlesearch import search
-
-                            _wait_for_google_search_slot()
-                            network_requested = True
-                            google_results = search(
-                                query,
-                                lang="vi",
-                                region="vn",
-                                advanced=True,
-                                num_results=5,
-                                sleep_interval=2,
-                            )
-                            for item in google_results or []:
-                                href = getattr(item, "url", "")
-                                if not href:
-                                    continue
-                                tier_results.append({
-                                    "title": getattr(item, "title", ""),
-                                    "href": href,
-                                    "body": getattr(item, "description", ""),
-                                    "source": source,
-                                    "query": query,
-                                })
-                        elif source == "Google CSE":
-                            network_requested = True
-                            with requests.get(
-                                "https://www.googleapis.com/customsearch/v1",
-                                params={
-                                    "key": cse_api_key, "cx": cse_id, "q": query,
-                                    "lr": "lang_vi", "gl": "vn", "num": 5,
-                                }, timeout=15,
-                            ) as response:
-                                if not response.ok:
-                                    try:
-                                        api_message = response.json().get("error", {}).get("message", "")
-                                    except (ValueError, AttributeError):
-                                        api_message = ""
-                                    if response.status_code in {401, 403}:
-                                        cse_api_disabled = True
-                                    message = f"Google CSE HTTP {response.status_code}"
-                                    if api_message:
-                                        message += f": {api_message}"
-                                    raise RuntimeError(message)
-                                payload = response.json()
-                            for item in payload.get("items", [])[:5]:
-                                href = item.get("link", "")
-                                if href:
-                                    tier_results.append({
-                                        "title": item.get("title", ""),
-                                        "href": href,
-                                        "body": item.get("snippet", ""),
-                                        "source": source,
-                                        "query": query,
-                                    })
-                        else:
-                            from ddgs import DDGS
-
-                            searcher = DDGS(timeout=15)
-                            network_requested = True
-                            ddgs_results = searcher.text(
-                                query,
-                                max_results=5,
-                                safesearch="off",
-                                backend="auto",
-                            )
-                            for item in ddgs_results or []:
-                                href = item.get("href") or item.get("url") or ""
-                                if not href:
-                                    continue
-                                tier_results.append({
-                                    "title": item.get("title", ""),
-                                    "href": href,
-                                    "body": item.get("body", ""),
-                                    "source": source,
-                                    "query": query,
-                                })
-
-                    # Reject malformed URLs before ranking; a cache hit is revalidated too.
+                    source_query_counts[source] += 1
+                    active_query = query
+                    tier_results, from_cache = fetch_source(
+                        source,
+                        group,
+                        active_query,
+                    )
                     tier_results = [
                         item for item in tier_results
-                        if item.get("href")
-                        and urlparse(item["href"]).scheme in {"http", "https"}
-                        and urlparse(item["href"]).hostname
+                        if _is_valid_result_url(item.get("href", ""))
                     ]
                     if not tier_results:
-                        last_error = f"{source} khong tra ve ket qua moi cho: {query}"
-                        search_diagnostics[source] = last_error
+                        source_empty_result_counts[source] += 1
+                        simple_query = _simplify_search_query(query)
+                        if simple_query and simple_query != query:
+                            source_query_counts[source] += 1
+                            queries_attempted.add(_normalize_search_query(simple_query))
+                            _log_step(
+                                "%s returned no valid URLs; retrying with a simplified query.",
+                                source,
+                            )
+                            active_query = simple_query
+                            tier_results, from_cache = fetch_source(
+                                source,
+                                group,
+                                active_query,
+                            )
+                            tier_results = [
+                                item for item in tier_results
+                                if _is_valid_result_url(item.get("href", ""))
+                            ]
+                    if not tier_results:
+                        source_failure_streaks[source] = 0
+                        source_status[source] = (
+                            "original and simplified queries returned 0 valid URLs"
+                            if _simplify_search_query(query) != query
+                            else (
+                                "cache returned 0 valid URLs"
+                                if from_cache
+                                else "source returned 0 valid URLs"
+                            )
+                        )
+                        last_error = f"{source} returned 0 valid URLs for query: {active_query}"
+                        search_diagnostics[source] = source_status[source]
                         continue
 
-                    # Cache each directional group independently; ranking happens
-                    # after all providers have contributed candidates.
                     if not from_cache:
-                        _save_search_cache(cache_source, cache_query, tier_results[:10])
+                        _save_search_cache(
+                            f"{group}:{source}",
+                            _normalize_search_query(active_query),
+                            tier_results[:10],
+                        )
+                    valid_link_count = len(tier_results)
+                    source_valid_url_counts[source] += valid_link_count
+                    new_link_count = 0
                     for item in tier_results:
                         item.setdefault("source", source)
-                        item.setdefault("query", provider_query)
+                        item.setdefault("query", active_query)
                         item.setdefault("query_group", group)
+                        if query_tier == 6:
+                            item["query_tier"] = "6"
+                            item["scoring_title"] = split_query_title
+                            item["scoring_author"] = split_query_author
                         for score_key in (
                             "book_match_score", "title_match_score", "author_match_score",
                             "semantic_match_score", "link_category", "category_priority_score",
@@ -1982,13 +2660,53 @@ def _search_best_link(
                             item.pop(score_key, None)
                         href = item.get("href", "")
                         if href in seen_links:
+                            if query_tier == 6:
+                                results_by_link[href].update({
+                                    "query_tier": "6",
+                                    "scoring_title": split_query_title,
+                                    "scoring_author": split_query_author,
+                                })
                             continue
                         seen_links.add(href)
+                        results_by_link[href] = item
                         found_results.append(item)
+                        new_link_count += 1
+                        if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                            break
+                    source_failure_streaks[source] = 0
+                    source_new_link_counts[source] += new_link_count
+                    source_status[source] = (
+                        f"returned {valid_link_count} valid URL(s), "
+                        f"added {new_link_count} new unique link(s)"
+                    )
                 except Exception as exc:  # blocks/rate limits should not stop the other source/pages
                     details = re.sub(r"\s+", " ", str(exc)).strip()[:180]
                     last_error = f"Loi {source} ({type(exc).__name__}): {details} | Query: {query}"
-                    search_diagnostics[source] = last_error
+                    failure_reason = describe_source_failure(exc)
+                    source_error_counts[source] += 1
+                    source_failure_streaks[source] += 1
+                    search_diagnostics[source] = failure_reason
+                    if "authentication/authorization" in failure_reason:
+                        disabled_sources.add(source)
+                        source_status[source] = (
+                            "disabled for this cover after authentication failure: "
+                            + failure_reason
+                        )
+                    elif source_failure_streaks[source] >= _SOURCE_FAILURE_STREAK_LIMIT:
+                        disabled_sources.add(source)
+                        source_status[source] = (
+                            f"disabled for this cover after "
+                            f"{source_failure_streaks[source]} consecutive failures: "
+                            f"{failure_reason}"
+                        )
+                    else:
+                        source_status[source] = (
+                            f"failed ({source_failure_streaks[source]}/"
+                            f"{_SOURCE_FAILURE_STREAK_LIMIT} consecutive failures): "
+                            f"{failure_reason}"
+                        )
+                if len(found_results) >= _TARGET_CANDIDATE_POOL:
+                    break
         if found_results:
             winner = choose_winner()
             if winner is not None:
@@ -1999,36 +2717,120 @@ def _search_best_link(
 
     # First loosen the query without adding KeyBERT terms or Boolean operators.
     simple_terms = [term for term in (title, author) if term.strip()]
-    if simple_terms and len(found_results) < 10:
+    if simple_terms and len(found_results) < _TARGET_CANDIDATE_POOL:
         simple_terms.append("sách" if _book_query_term(text) != "book" else "book")
         simple_query = " ".join(simple_terms)
         run_queries([(4, simple_query)])
 
     # Retry with only the title if OCR got the author wrong or query terms
     # from the cover make the search too restrictive.
-    if title and len(found_results) < 10:
+    if title and len(found_results) < _TARGET_CANDIDATE_POOL:
         run_queries([(4, variant) for variant in _text_variants(title)])
 
-    if keyword_callback is not None and not keywords:
+    if (
+        allow_fused_queries
+        and title
+        and len(found_results) < _TARGET_CANDIDATE_POOL
+    ):
+        split_title = _split_fused_text(title)
+        split_author = _split_fused_text(author) if author else None
+        if split_title or split_author:
+            split_query_title = split_title or title
+            split_query_author = split_author or author
+            split_terms = [
+                split_query_title,
+                split_query_author,
+                "sách" if _book_query_term(text) != "book" else "book",
+            ]
+            split_query = " ".join(term for term in split_terms if term.strip())
+            if split_query and _normalize_search_query(split_query) not in {
+                _normalize_search_query(query) for _, query in exact_queries
+            }:
+                _log_step(
+                    "Trying one controlled OCR token-split search variant after weak matches."
+                )
+                run_queries([(6, split_query)])
+
+    if (
+        keyword_callback is not None
+        and not keywords
+        and len(found_results) < _TARGET_CANDIDATE_POOL
+    ):
         try:
             keywords = keyword_callback()
         except Exception as exc:
             details = re.sub(r"\s+", " ", str(exc)).strip()[:160]
-            last_error = f"KeyBERT du phong loi: {type(exc).__name__}: {details}"
+            last_error = f"KeyBERT bo tro loi: {type(exc).__name__}: {details}"
+
+    title_word_count = len(re.findall(r"[a-z0-9]+", _fold_cover_text(title)))
+    title_is_weak = title_word_count < 2
+    if title_is_weak or len(found_results) < 15:
+        keyword_terms = _fallback_query_terms(keywords, "", "", "")
+        if len(keyword_terms) < 2:
+            keyword_terms = _fallback_query_terms([], title, author, publisher)
+        keyword_base = " ".join(keyword_terms[:5])
+        if keyword_base:
+            context_queries = [
+                (5, f"{keyword_base} ebook pdf"),
+                (5, f"{keyword_base} nhà sách"),
+                (5, f"{keyword_base} review sách"),
+            ]
+            pending_context_queries = [
+                (tier, query)
+                for tier, query in context_queries
+                if _normalize_search_query(query) not in queries_attempted
+            ]
+            if pending_context_queries:
+                _log_step(
+                    "Expanding book search with cleaned OCR keywords; "
+                    "candidate pool currently has %d unique URL(s).",
+                    len(found_results),
+                )
+                run_queries(pending_context_queries)
 
     fallback_terms = _fallback_query_terms(keywords, title, author, publisher)
-    if fallback_terms and len(found_results) < 10:
+    if (
+        fallback_terms
+        and len(found_results) < _TARGET_CANDIDATE_POOL
+    ):
         fallback_query = " ".join([*fallback_terms, _book_query_term(text)])
-        if not any(query == fallback_query for _, query in exact_queries):
+        if _normalize_search_query(fallback_query) not in queries_attempted:
             run_queries([(5, fallback_query)])
+
+    if len(found_results) < 5:
+        compact_terms = _fallback_query_terms(keywords, title, author, publisher)
+        compact_query = " ".join([
+            *compact_terms[:4],
+            _book_query_term(text),
+        ]).strip()
+        if (
+            compact_query
+            and _normalize_search_query(compact_query) not in queries_attempted
+        ):
+            _log_step(
+                "Trying a compact plain-text fallback query; "
+                "candidate pool currently has %d unique URL(s).",
+                len(found_results),
+            )
+            run_queries([(7, compact_query)])
+
+    log_source_summary()
 
     if found_results:
         ranked_results = grouped_results()
-        first = ranked_results[0] if ranked_results else found_results[0]
+        if not ranked_results:
+            return "", "Không có URL kết quả hợp lệ.", [], network_requested
+        first = ranked_results[0]
+        search_info = f"{first.get('source', '')}: {first.get('query', '')}"
+        if len(ranked_results) < _TOP_LINKS_LIMIT:
+            search_info += (
+                f" | Chỉ tìm được {len(ranked_results)}/{_TOP_LINKS_LIMIT} "
+                "URL hợp lệ sau khi kiểm tra các nguồn."
+            )
         return (
             first["href"],
-            f"{first.get('source', '')}: {first.get('query', '')}",
-            ranked_results or found_results[:10],
+            search_info,
+            ranked_results,
             network_requested,
         )
 
@@ -2038,7 +2840,10 @@ def _search_best_link(
         "Không lấy được link nào từ công cụ tìm kiếm (API/mạng lỗi hoặc query không trả kết quả)."
     )
     if last_error:
-        detail = " | ".join(search_diagnostics.values()) or last_error
+        detail = " | ".join(
+            f"{source}: {reason}"
+            for source, reason in search_diagnostics.items()
+        ) or last_error
         no_links_note += " Chi tiết: " + detail[:900]
     return "", no_links_note, [], network_requested
 
@@ -2156,35 +2961,52 @@ def process_pdf(
                                 _LOGGER.error("OCR worker recovery failed: %s", ocr_failure)
                                 ocr_lines = []
                 raw_text = _lines_to_text(ocr_lines)
-                title_raw, author_raw, publisher_raw = _extract_cover_fields(ocr_lines)
+                signals = _analyze_cover_signals(ocr_lines)
+                _log_cover_signals(signals)
+                title_raw, author_raw, publisher_raw = _extract_cover_fields(
+                    ocr_lines,
+                    signals,
+                    allow_layout_fallback=False,
+                )
                 text = _lines_to_text(ocr_lines)
-                title, author, publisher = _extract_cover_fields(ocr_lines)
+                title, author, publisher = _extract_cover_fields(ocr_lines, signals)
                 network_requested = False
 
                 if text.strip():
                     keyword_error = ""
-                    keywords = []
+                    keybert_keywords: list[str] = []
                     keywords_ready = False
-                    keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False)
+                    keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=True)
 
                     def ensure_keywords() -> list[str]:
-                        nonlocal keywords, keyword_error, keywords_ready
+                        nonlocal keybert_keywords, keyword_error, keywords_ready
                         if not keywords_ready:
                             keywords_ready = True
                             try:
-                                keywords, _ = _extract_keywords(text)
-                            except Exception as exc:
-                                keywords = []
-                                keyword_error = (
-                                    f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
+                                keybert_keywords, _ = _extract_keywords(
+                                    text,
+                                    ocr_lines,
+                                    title,
+                                    author,
                                 )
-                                _LOGGER.exception("KeyBERT fallback extraction failed.")
-                        return keywords
+                            except Exception as exc:
+                                keybert_keywords = []
+                                keyword_error = (
+                                    f"KeyBERT bo tro loi: {type(exc).__name__}: {exc}"
+                                )
+                                _LOGGER.exception(
+                                    "KeyBERT supplementary keyword extraction failed."
+                                )
+                        return keybert_keywords
 
-                    # Short/missing titles need keywords immediately; otherwise defer
-                    # KeyBERT until both exact-query tiers fail.
-                    if keybert_enabled and (not title or len(title.strip()) < 6):
-                        ensure_keywords()
+                    keywords = _build_cover_keywords(
+                        title,
+                        author,
+                        publisher,
+                        ocr_lines,
+                        signals,
+                        ensure_keywords if keybert_enabled else None,
+                    )
                     _log_step("Searching for book match for cover %d.", cover_number)
                     link, search_info, search_results, network_requested = _search_best_link(
                         keywords,
@@ -2193,11 +3015,16 @@ def process_pdf(
                         author,
                         ensure_keywords if keybert_enabled else None,
                         publisher,
+                        allow_fused_queries=signals.has_anomaly,
                     )
                     title, author, publisher = _correct_fields_from_search(
                         title, author, publisher, search_results
                     )
-                    note = "" if link else search_info
+                    note = (
+                        search_info
+                        if not link or len(search_results) < _TOP_LINKS_LIMIT
+                        else ""
+                    )
                     if keyword_error:
                         note = f"{note} | {keyword_error}" if note else keyword_error
                 else:
@@ -2222,7 +3049,10 @@ def process_pdf(
                     title=title,
                     author=author,
                     publisher=publisher,
-                    title_variants=_text_variants(title),
+                    title_variants=_text_variants(
+                        title,
+                        include_fused=signals.has_anomaly,
+                    ),
                     normalized_ocr_text=_normalize_ocr_text(text),
                     title_raw=title_raw,
                     author_raw=author_raw,
@@ -2268,29 +3098,48 @@ def process_image(
         ocr_lines = ocr_worker.recognize(image)
     del image
     raw_text = _lines_to_text(ocr_lines)
-    title_raw, author_raw, publisher_raw = _extract_cover_fields(ocr_lines)
+    signals = _analyze_cover_signals(ocr_lines)
+    _log_cover_signals(signals)
+    title_raw, author_raw, publisher_raw = _extract_cover_fields(
+        ocr_lines,
+        signals,
+        allow_layout_fallback=False,
+    )
     text = _lines_to_text(ocr_lines)
-    title, author, publisher = _extract_cover_fields(ocr_lines)
+    title, author, publisher = _extract_cover_fields(ocr_lines, signals)
     if text.strip():
         keyword_error = ""
-        keywords: list[str] = []
+        keybert_keywords: list[str] = []
         keywords_ready = False
-        keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=False)
+        keybert_enabled = _env_enabled("TIMSACH_ENABLE_KEYBERT", default=True)
 
         def ensure_keywords() -> list[str]:
-            nonlocal keywords, keyword_error, keywords_ready
+            nonlocal keybert_keywords, keyword_error, keywords_ready
             if not keywords_ready:
                 keywords_ready = True
                 try:
-                    keywords, _ = _extract_keywords(text)
+                    keybert_keywords, _ = _extract_keywords(
+                        text,
+                        ocr_lines,
+                        title,
+                        author,
+                    )
                 except Exception as exc:
-                    keywords = []
-                    keyword_error = f"KeyBERT du phong loi: {type(exc).__name__}: {exc}"
-                    _LOGGER.exception("KeyBERT fallback extraction failed.")
-            return keywords
+                    keybert_keywords = []
+                    keyword_error = f"KeyBERT bo tro loi: {type(exc).__name__}: {exc}"
+                    _LOGGER.exception(
+                        "KeyBERT supplementary keyword extraction failed."
+                    )
+            return keybert_keywords
 
-        if keybert_enabled and (not title or len(title.strip()) < 6):
-            ensure_keywords()
+        keywords = _build_cover_keywords(
+            title,
+            author,
+            publisher,
+            ocr_lines,
+            signals,
+            ensure_keywords if keybert_enabled else None,
+        )
         _log_step("Searching for book match for uploaded image.")
         link, search_info, search_results, _ = _search_best_link(
             keywords,
@@ -2299,11 +3148,16 @@ def process_image(
             author,
             ensure_keywords if keybert_enabled else None,
             publisher,
+            allow_fused_queries=signals.has_anomaly,
         )
         title, author, publisher = _correct_fields_from_search(
             title, author, publisher, search_results
         )
-        note = "" if link else search_info
+        note = (
+            search_info
+            if not link or len(search_results) < _TOP_LINKS_LIMIT
+            else ""
+        )
         if keyword_error:
             note = f"{note} | {keyword_error}" if note else keyword_error
     else:
@@ -2323,7 +3177,10 @@ def process_image(
         title=title,
         author=author,
         publisher=publisher,
-        title_variants=_text_variants(title),
+        title_variants=_text_variants(
+            title,
+            include_fused=signals.has_anomaly,
+        ),
         normalized_ocr_text=_normalize_ocr_text(text),
         title_raw=title_raw,
         author_raw=author_raw,
@@ -2363,9 +3220,12 @@ def format_results(results: list[CoverResult]) -> str:
             lines.append("Nhà xuất bản OCR gốc: " + result.publisher_raw)
         if result.title_variants:
             lines.append("Biến thể truy vấn tên sách: " + " | ".join(result.title_variants))
-        lines.append("Từ khóa KeyBERT: " + (", ".join(result.keywords) if result.keywords else "(không có)"))
+        lines.append(
+            "Từ khóa (OCR + KeyBERT): "
+            + (", ".join(result.keywords) if result.keywords else "(không có)")
+        )
         lines.append("Link đầu tiên tìm được: " + (result.link or "(chưa tìm được link)"))
-        lines.append("Các link tìm được:")
+        lines.append("Các link tìm được (tối đa 5, xếp theo điểm):")
         if result.search_results:
             for index, candidate in enumerate(result.search_results, start=1):
                 title = candidate.get("title", "") or "(không có tiêu đề)"
@@ -2373,7 +3233,10 @@ def format_results(results: list[CoverResult]) -> str:
                 body = candidate.get("body", "")
                 source = f"[{candidate['source']}] " if candidate.get("source") else ""
                 category = candidate.get("link_category", "other")
-                lines.append(f"{index}. [{category}] {source}{title}\n   {href}")
+                score = candidate.get("final_score", "0")
+                lines.append(
+                    f"{index}. [{category}] [điểm {score}] {source}{title}\n   {href}"
+                )
                 if candidate.get("query"):
                     lines.append(f"   Query: {candidate['query']}")
                 if body:

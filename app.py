@@ -138,16 +138,28 @@ class ResultCard(QFrame):
                 title = html.escape(candidate.get("title") or candidate.get("href") or "Kết quả")
                 href = html.escape(candidate.get("href", ""), quote=True)
                 description = html.escape(candidate.get("body", ""))
+                source = html.escape(candidate.get("source", ""))
+                query = html.escape(candidate.get("query", ""))
+                score = html.escape(candidate.get("final_score", "0"))
                 if href:
                     body.append(f"<li><a href='{href}'>{title}</a>")
                 else:
                     body.append(f"<li>{title}")
+                details = [f"Điểm: {score}"]
+                if source:
+                    details.append(f"Nguồn: {source}")
+                if query:
+                    details.append(f"Query: {query}")
+                body.append(f"<div class='muted'>{' · '.join(details)}</div>")
                 if description:
                     body.append(f"<div class='muted'>{description}</div>")
                 body.append("</li>")
             body.append("</ol>")
         elif not item.link:
-            body.append("<div class='muted'>Bing không trả về link ứng viên.</div>")
+            body.append("<div class='muted'>Không có URL ứng viên hợp lệ từ các nguồn tìm kiếm.</div>")
+
+        if item.link and item.note:
+            body.append(f"<div class='muted'>{html.escape(item.note)}</div>")
 
         details = QLabel("".join(body))
         details.setObjectName("resultBody")

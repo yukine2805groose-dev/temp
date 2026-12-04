@@ -13,9 +13,15 @@ import numpy as np
 
 import manguon
 from manguon import (
+    CoverSignals,
+    CoverResult,
     OCRLine,
     OCRWorkerError,
     _OCRProcessClient,
+    _analyze_cover_signals,
+    _build_cover_keywords,
+    _clean_text_for_keywords,
+    _correct_fields_from_search,
     _detect_cover_grid,
     _extract_cover_fields,
     _extract_keywords,
@@ -25,6 +31,9 @@ from manguon import (
     _ocr_page,
     _prepare_page,
     _publisher_from_line,
+    _rank_grouped_search_results,
+    _select_search_result,
+    _search_best_link,
     _split_page_covers,
     _text_variants,
     configure_logging,
@@ -33,8 +42,100 @@ from manguon import (
 
 
 class ModelPipelineTests(unittest.TestCase):
-    def test_optional_models_are_disabled_by_default(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
+    def test_searxng_config_normalizes_and_persists_instance_url(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ, {"LOCALAPPDATA": temp_dir}, clear=True
+        ):
+            manguon.configure_searxng("http://127.0.0.1:8080/search/")
+            config_path = (
+                Path(temp_dir)
+                / "TimSachTuAnhBia"
+                / "searxng_config.json"
+            )
+            self.assertTrue(config_path.is_file())
+            self.assertEqual(
+                config_path.read_text(encoding="utf-8"),
+                '{\n  "base_url": "http://127.0.0.1:8080"\n}',
+            )
+            self.assertTrue(manguon.searxng_configured())
+            self.assertEqual(
+                manguon._searxng_base_url(),
+                "http://127.0.0.1:8080",
+            )
+
+    def test_searxng_environment_precedes_file_and_rejects_invalid_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "LOCALAPPDATA": temp_dir,
+                "SEARXNG_URL": "https://search.example/search",
+                "SEARXNG_BASE_URL": "http://ignored.example",
+            },
+            clear=True,
+        ):
+            manguon.configure_searxng("http://127.0.0.1:8080")
+            self.assertEqual(
+                manguon._searxng_base_url(),
+                "https://search.example",
+            )
+
+        for invalid_url in (
+            "",
+            "ftp://search.example",
+            "https:///search",
+            "search.example",
+        ):
+            self.assertEqual(manguon._normalize_searxng_url(invalid_url), "")
+            with self.assertRaises(ValueError):
+                manguon.configure_searxng(invalid_url)
+
+    def test_search_skips_unconfigured_searxng_and_keeps_duckduckgo_available(self) -> None:
+        requests_module = ModuleType("requests")
+        requests_module.get = lambda *_args, **_kwargs: self.fail(
+            "SearXNG should not be called without a configured URL"
+        )
+        ddgs_module = ModuleType("ddgs")
+
+        class FakeDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, _query, **_kwargs):
+                return [{
+                    "href": "https://duck.example/the-hobbit",
+                    "title": "The Hobbit",
+                    "body": "A novel by J. R. R. Tolkien",
+                }]
+
+        ddgs_module.DDGS = FakeDDGS
+        logged_messages = []
+
+        def record_log(message, *args):
+            logged_messages.append(message % args if args else message)
+
+        with patch.dict(
+            sys.modules,
+            {"requests": requests_module, "ddgs": ddgs_module},
+        ), patch("manguon._searxng_base_url", return_value=""), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"), patch(
+            "manguon._log_step", side_effect=record_log
+        ):
+            link, _note, results, _ = _search_best_link(
+                ["The Hobbit"],
+                "The Hobbit",
+                title="The Hobbit",
+            )
+
+        self.assertEqual(link, "https://duck.example/the-hobbit")
+        self.assertEqual(results[0]["source"], "DuckDuckGo")
+        self.assertTrue(any(
+            "SearXNG" in message and "not configured or invalid" in message
+            for message in logged_messages
+        ))
+
+    def test_keybert_can_be_explicitly_disabled(self) -> None:
+        with patch.dict(os.environ, {"TIMSACH_ENABLE_KEYBERT": "0"}, clear=True):
             with patch("manguon._SEMANTIC_MODEL", None), patch(
                 "manguon._SEMANTIC_MODEL_FAILED", False
             ), patch("manguon._KEYBERT_MODEL", object()) as model:
@@ -79,6 +180,7 @@ class ModelPipelineTests(unittest.TestCase):
             def extract_keywords(self, _text, **_kwargs):
                 type(self).extraction_calls += 1
                 assert _kwargs["top_n"] == 8
+                assert _kwargs["keyphrase_ngram_range"] == (1, 4)
                 return [(_text, 0.9)]
 
         keybert_module = ModuleType("keybert")
@@ -101,17 +203,24 @@ class ModelPipelineTests(unittest.TestCase):
         )
 
         def fake_search(
-            _keywords, _text, _title, _author, ensure_keywords, _publisher
+            _keywords,
+            _text,
+            _title,
+            _author,
+            ensure_keywords,
+            _publisher,
+            allow_fused_queries=False,
         ):
             self.assertTrue(_text.strip())
             self.assertIn(_title, _text)
-            self.assertEqual(_keywords, [])
+            self.assertIn(_title, _keywords)
             self.assertEqual(_author, "")
             self.assertEqual(_publisher, "")
+            self.assertTrue(allow_fused_queries)
             ensure_keywords()
             return "", "offline test", [], False
 
-        with patch.dict(os.environ, {"TIMSACH_ENABLE_KEYBERT": "1"}), patch.dict(
+        with patch.dict(os.environ, {}, clear=True), patch.dict(
             sys.modules, {"keybert": keybert_module}
         ), patch("manguon._KEYBERT_MODEL", None), patch(
             "manguon._KEYBERT_INIT_FAILED", False
@@ -128,6 +237,144 @@ class ModelPipelineTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(FakeKeyBERT.attempts, 1)
         self.assertEqual(FakeKeyBERT.extraction_calls, 2)
+
+    def test_cover_keywords_always_include_core_and_conditionally_enrich(self) -> None:
+        def line(text, confidence=0.95):
+            return OCRLine(
+                text,
+                confidence,
+                ((20, 10), (280, 10), (280, 40), (20, 40)),
+            )
+
+        stable_lines = [
+            line("The Hobbit"),
+            line("J. R. R. Tolkien"),
+            line("Penguin"),
+            line("New York"),
+            line("copyright 2025"),
+        ]
+        stable_signals = _analyze_cover_signals(stable_lines)
+        keybert_calls = []
+        stable_keywords = _build_cover_keywords(
+            "The Hobbit",
+            "J. R. R. Tolkien",
+            "Penguin",
+            stable_lines,
+            stable_signals,
+            lambda: keybert_calls.append(True) or ["Fantasy Adventure"],
+        )
+        self.assertIn("The Hobbit", stable_keywords)
+        self.assertIn("J. R. R. Tolkien", stable_keywords)
+        self.assertIn("Penguin", stable_keywords)
+        self.assertEqual(keybert_calls, [])
+
+        sparse_lines = [line("Quiet Story")]
+        sparse_signals = _analyze_cover_signals(sparse_lines)
+        sparse_keybert_calls = []
+        sparse_keywords = _build_cover_keywords(
+            "",
+            "",
+            "",
+            sparse_lines,
+            sparse_signals,
+            lambda: sparse_keybert_calls.append(True) or ["Hidden Theme"],
+        )
+        self.assertIn("Quiet Story", sparse_keywords)
+        self.assertNotIn("Quiet", sparse_keywords)
+        self.assertEqual(sparse_keybert_calls, [True])
+        self.assertIn("Hidden Theme", sparse_keywords)
+
+        noise_lines = [line("ISBN 978-1-234-56789-0")]
+        noise_keywords = _build_cover_keywords(
+            "",
+            "",
+            "",
+            noise_lines,
+            _analyze_cover_signals(noise_lines),
+            lambda: self.fail("KeyBERT should not run when OCR contains only noise"),
+        )
+        self.assertEqual(noise_keywords, [])
+
+        anomalous_signals = CoverSignals(
+            line_count=4,
+            mean_confidence=0.9,
+            long_tokens=("UNUSUALTOKEN",),
+            isolated_character_count=0,
+            has_low_confidence=False,
+            has_fragmentation=False,
+            has_layout_anomaly=False,
+        )
+        anomaly_keywords = _build_cover_keywords(
+            "The Hobbit",
+            "J. R. R. Tolkien",
+            "Penguin",
+            stable_lines,
+            anomalous_signals,
+            lambda: ["Middle Earth"],
+        )
+        self.assertIn("Middle Earth", anomaly_keywords)
+        self.assertEqual(anomaly_keywords.count("The Hobbit"), 1)
+
+    def test_keybert_input_cleanup_and_phrase_postprocessing(self) -> None:
+        def line(text):
+            return OCRLine(
+                text,
+                0.95,
+                ((20, 10), (280, 10), (280, 40), (20, 40)),
+            )
+
+        lines = [
+            line("BEST SELLER"),
+            line("INTERNATIONAL"),
+            line("NXB TRẺ"),
+            line("Dịch"),
+            line("# R"),
+            line("haynhát thanhcông Cuönsäch"),
+        ]
+        raw_text = "\n".join(line_item.text for line_item in lines)
+        self.assertEqual(
+            _clean_text_for_keywords(raw_text, lines),
+            "hay nhát thanh công Cuơn sach",
+        )
+
+        class CaptureModel:
+            def extract_keywords(self, text, **kwargs):
+                self.text = text
+                self.options = kwargs
+                return [
+                    ("book of", 0.99),
+                    ("New York City", 0.95),
+                    ("The Hobbit", 0.20),
+                    ("Hobbit", 0.80),
+                    ("New York", 0.70),
+                    ("J R Tolkien", 0.60),
+                ]
+
+        model = CaptureModel()
+        with patch.dict(os.environ, {"TIMSACH_ENABLE_KEYBERT": "1"}), patch(
+            "manguon._KEYBERT_MODEL", model
+        ):
+            keywords, returned_model = _extract_keywords(
+                raw_text,
+                lines,
+                title="The Hobbit",
+                author="J R Tolkien",
+            )
+
+        self.assertIs(returned_model, model)
+        self.assertEqual(
+            model.text,
+            "hay nhát thanh công Cuơn sach",
+        )
+        self.assertEqual(model.options["keyphrase_ngram_range"], (1, 4))
+        self.assertIn("The Hobbit", keywords)
+        self.assertIn("J R Tolkien", keywords)
+        self.assertNotIn("book of", keywords)
+        self.assertEqual(
+            sum(keyword in {"New York", "New York City"} for keyword in keywords),
+            1,
+        )
+        self.assertNotIn("Hobbit", keywords)
 
     def test_failed_optional_easyocr_fallback_keeps_paddle_result(self) -> None:
         class EmptyOCR:
@@ -175,6 +422,598 @@ class ModelPipelineTests(unittest.TestCase):
             ((0, 40), (100, 40), (100, 60), (0, 60)),
         )
         self.assertEqual(_extract_cover_fields([publisher_line])[2], "NXB TRE")
+
+    def test_anomaly_signals_enable_bounded_layout_and_author_fallbacks(self) -> None:
+        def line(text, confidence, left, top, width, height):
+            return OCRLine(
+                text,
+                confidence,
+                (
+                    (left, top),
+                    (left + width, top),
+                    (left + width, top + height),
+                    (left, top + height),
+                ),
+            )
+
+        layout_lines = [
+            line("THE ART", 0.96, 100, 100, 200, 40),
+            line("OF", 0.92, 180, 145, 40, 20),
+            line("WAR", 0.95, 110, 175, 180, 40),
+            line("MARGARET ATWOOD", 0.94, 100, 500, 200, 24),
+        ]
+        signals = _analyze_cover_signals(layout_lines)
+        self.assertIsInstance(signals, CoverSignals)
+        self.assertTrue(signals.has_layout_anomaly)
+        baseline = _extract_cover_fields(
+            layout_lines,
+            signals,
+            allow_layout_fallback=False,
+        )
+        improved = _extract_cover_fields(layout_lines, signals)
+        self.assertEqual(baseline[0], "THE ART WAR")
+        self.assertEqual(improved[0], "THE ART OF WAR")
+        self.assertEqual(improved[1], "MARGARET ATWOOD")
+
+        fused_title_lines = [
+            line("THELITTLEPRINCE", 0.20, 100, 200, 300, 60),
+            line("JANE DOE", 0.93, 150, 650, 140, 12),
+        ]
+        fused_signals = _analyze_cover_signals(fused_title_lines)
+        self.assertTrue(fused_signals.long_tokens)
+        baseline_author = _extract_cover_fields(
+            fused_title_lines,
+            fused_signals,
+            allow_layout_fallback=False,
+        )[1]
+        improved_author = _extract_cover_fields(fused_title_lines, fused_signals)[1]
+        self.assertEqual(baseline_author, "")
+        self.assertEqual(improved_author, "JANE DOE")
+
+    def test_title_fragments_and_author_subtitles_are_separated(self) -> None:
+        def line(text, left, top, width, height):
+            return OCRLine(
+                text,
+                0.95,
+                (
+                    (left, top),
+                    (left + width, top),
+                    (left + width, top + height),
+                    (left, top + height),
+                ),
+            )
+
+        title_lines = [
+            line("DAC", 100, 100, 140, 50),
+            line("NHAN", 100, 155, 140, 50),
+            line("TAM", 100, 210, 140, 50),
+        ]
+        subtitle_lines = [line("& Influence People", 100, 480, 250, 22)]
+        title, author, _ = _extract_cover_fields(title_lines + subtitle_lines)
+        self.assertEqual(title, "DAC NHAN TAM")
+        self.assertEqual(author, "")
+
+        labelled_author = line("Tác giả: Jane Doe", 100, 480, 250, 22)
+        _, author, _ = _extract_cover_fields(title_lines + [labelled_author])
+        self.assertEqual(author, "Jane Doe")
+
+    def test_fused_token_variants_preserve_raw_and_split_only_confidently(self) -> None:
+        variants = _text_variants("THELITTLEPRINCE", include_fused=True)
+        self.assertEqual(variants[0], "THELITTLEPRINCE")
+        self.assertIn("THE LITTLE PRINCE", variants)
+        self.assertIn(
+            "DAC NHAN TAM",
+            _text_variants("DACNHANTAM", include_fused=True),
+        )
+        self.assertEqual(
+            _text_variants("The Great Gatsby", include_fused=True),
+            ["The Great Gatsby"],
+        )
+        self.assertEqual(
+            _text_variants("UNFAMILIARLONGTOKEN", include_fused=True),
+            ["UNFAMILIARLONGTOKEN"],
+        )
+
+    def test_fused_search_fallback_is_single_and_rejects_unrelated_titles(self) -> None:
+        searx_queries = []
+        ddg_queries = []
+
+        class EmptyResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.exit_details = (exc_type, exc_value, traceback)
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"results": []}
+
+        requests_module = ModuleType("requests")
+
+        def fake_get(url, **kwargs):
+            self.assertEqual(url, "http://searx.test/search")
+            self.assertEqual(kwargs["timeout"], 15)
+            self.assertEqual(kwargs["headers"]["Accept"], "application/json")
+            searx_queries.append(kwargs["params"]["q"])
+            return EmptyResponse()
+
+        requests_module.get = fake_get
+
+        class EmptyDDGS:
+            def __init__(self, timeout):
+                self.timeout = timeout
+
+            def text(self, query, **kwargs):
+                self.last_query = query
+                self.last_options = kwargs
+                ddg_queries.append(query)
+                return []
+
+        ddgs_module = ModuleType("ddgs")
+        ddgs_module.DDGS = EmptyDDGS
+        with patch.dict(
+            sys.modules,
+            {
+                "requests": requests_module,
+                "ddgs": ddgs_module,
+            },
+        ), patch("manguon._searxng_base_url", return_value="http://searx.test"), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"):
+            _search_best_link(
+                [],
+                "THELITTLEPRINCE",
+                title="THELITTLEPRINCE",
+                allow_fused_queries=True,
+            )
+            _search_best_link(
+                ["Đắc", "Đắc Nhân Tâm", "Nguyễn Nhật Ánh"],
+                "Đắc Nhân Tâm",
+                title="Đắc",
+                author="Nguyễn Nhật Ánh",
+            )
+
+        self.assertEqual(searx_queries.count("THE LITTLE PRINCE book"), 1)
+        self.assertTrue(any(
+            "Đắc" in query
+            and "Nguyễn Nhật Ánh" in query
+            and "book" in query
+            for query in searx_queries
+        ))
+        title_only_query = next(
+            index for index, query in enumerate(searx_queries)
+            if query.startswith('"Đắc" (ebook')
+        )
+        author_query = next(
+            index for index, query in enumerate(searx_queries)
+            if query.startswith('"Đắc" "Nguyễn Nhật Ánh" (ebook')
+        )
+        self.assertLess(title_only_query, author_query)
+        self.assertTrue(ddg_queries)
+
+        unrelated = {
+            "title": "Prince of Persia",
+            "canonical_title": "Prince of Persia",
+            "href": "https://books.example/prince",
+            "body": "",
+            "query_tier": "6",
+            "scoring_title": "THE LITTLE PRINCE",
+            "scoring_author": "",
+        }
+        selected = _select_search_result(
+            [unrelated],
+            [],
+            "THELITTLEPRINCE",
+            "",
+            "THELITTLEPRINCE",
+            0,
+        )
+        self.assertIs(selected, unrelated)
+        self.assertEqual(unrelated["relevance_gate"], "pass")
+        self.assertLess(float(unrelated["book_match_score"]), 0.60)
+        wikipedia_result = {
+            "title": "Darshan (Tamil actor)",
+            "canonical_title": "Darshan (Tamil actor)",
+            "href": "https://en.wikipedia.org/wiki/Darshan_(actor)",
+            "body": "Indian film actor",
+        }
+        selected = _select_search_result(
+            [wikipedia_result],
+            ["Đắc Nhân Tâm"],
+            "Đắc Nhân Tâm",
+            "",
+            "Đắc Nhân Tâm",
+            0,
+        )
+        self.assertIs(selected, wikipedia_result)
+        self.assertEqual(wikipedia_result["link_category"], "other")
+        self.assertEqual(wikipedia_result["relevance_gate"], "pass")
+        self.assertLess(float(wikipedia_result["title_match_score"]), 0.55)
+
+        exact_wikipedia_result = {
+            "title": "Đắc Nhân Tâm - Wikipedia",
+            "canonical_title": "Đắc Nhân Tâm - Wikipedia",
+            "href": "https://en.wikipedia.org/wiki/Dac_Nhan_Tam",
+            "body": "",
+        }
+        selected = _select_search_result(
+            [exact_wikipedia_result],
+            ["Đắc Nhân Tâm"],
+            "Đắc Nhân Tâm",
+            "",
+            "Đắc Nhân Tâm",
+            0,
+        )
+        self.assertIs(selected, exact_wikipedia_result)
+        self.assertEqual(exact_wikipedia_result["relevance_gate"], "pass")
+        self.assertEqual(
+            _correct_fields_from_search(
+                "THELITTLEPRINCE",
+                "",
+                "",
+                [unrelated],
+            ),
+            ("THELITTLEPRINCE", "", ""),
+        )
+
+    def test_search_collects_candidate_pool_and_returns_global_top_five(self) -> None:
+        class BookResponse:
+            ok = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "results": [
+                        {
+                            "title": "The Hobbit",
+                            "url": f"https://searx.example/result-{index}",
+                            "content": "A book by J. R. R. Tolkien",
+                        } for index in range(8)
+                    ],
+                }
+
+        requests_module = ModuleType("requests")
+        request_calls = []
+
+        def fake_get(url, **kwargs):
+            self.assertEqual(url, "http://searx.test/search")
+            self.assertEqual(kwargs["params"]["format"], "json")
+            self.assertEqual(kwargs["params"]["safesearch"], "0")
+            request_calls.append((url, kwargs))
+            return BookResponse()
+
+        requests_module.get = fake_get
+        ddgs_module = ModuleType("ddgs")
+        ddgs_calls = []
+
+        class FakeDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, query, **_kwargs):
+                ddgs_calls.append(query)
+                source_call = len(ddgs_calls)
+                return [
+                    {
+                        "href": f"https://duck.example/result-{source_call}-{index}",
+                        "title": "The Hobbit",
+                        "body": "A book by J. R. R. Tolkien",
+                    }
+                    for index in range(5)
+                ]
+
+        ddgs_module.DDGS = FakeDDGS
+        observed_pool_sizes = []
+        original_rank = manguon._rank_grouped_search_results
+
+        def record_pool_size(results, *args):
+            observed_pool_sizes.append(len(results))
+            return original_rank(results, *args)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "requests": requests_module,
+                "ddgs": ddgs_module,
+            },
+        ), patch("manguon._searxng_base_url", return_value="http://searx.test"), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"), patch(
+            "manguon._rank_grouped_search_results", side_effect=record_pool_size
+        ):
+            link, _, results, _ = _search_best_link(
+                ["The Hobbit", "J. R. R. Tolkien"],
+                "The Hobbit",
+                title="The Hobbit",
+                author="J. R. R. Tolkien",
+            )
+
+        self.assertGreaterEqual(len(request_calls), 2)
+        self.assertGreaterEqual(len(ddgs_calls), 1)
+        self.assertIn(manguon._TARGET_CANDIDATE_POOL, observed_pool_sizes)
+        self.assertEqual(len(results), 5)
+        self.assertEqual(len({result["href"] for result in results}), 5)
+        self.assertEqual(link, results[0]["href"])
+        self.assertEqual(
+            [float(item["final_score"]) for item in results],
+            sorted(
+                (float(item["final_score"]) for item in results),
+                reverse=True,
+            ),
+        )
+
+    def test_search_logs_source_status_skips_repeat_failures_and_simplifies_queries(self) -> None:
+        class EmptyResponse:
+            ok = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"results": []}
+
+        requests_module = ModuleType("requests")
+        searx_queries = []
+
+        def fake_get(url, params, timeout, headers):
+            self.assertEqual(url, "http://searx.test/search")
+            self.assertEqual(timeout, 15)
+            self.assertEqual(headers["Accept"], "application/json")
+            searx_queries.append(params["q"])
+            return EmptyResponse()
+
+        requests_module.get = fake_get
+        ddgs_module = ModuleType("ddgs")
+        ddg_queries = []
+
+        class FailingDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, query, **_kwargs):
+                ddg_queries.append(query)
+                raise TimeoutError("network timed out")
+
+        ddgs_module.DDGS = FailingDDGS
+        logged_messages = []
+
+        def record_log(message, *args):
+            logged_messages.append(message % args if args else message)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "requests": requests_module,
+                "ddgs": ddgs_module,
+            },
+        ), patch("manguon._searxng_base_url", return_value="http://searx.test"), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"), patch(
+            "manguon._log_step", side_effect=record_log
+        ):
+            link, note, results, _ = _search_best_link(
+                ["The Hobbit"],
+                "The Hobbit",
+                title="The Hobbit",
+            )
+
+        self.assertEqual(link, "")
+        self.assertEqual(results, [])
+        self.assertEqual(len(ddg_queries), 2)
+        complex_query = next(query for query in searx_queries if " OR " in query)
+        self.assertIn(manguon._simplify_search_query(complex_query), searx_queries)
+        self.assertIn("SearXNG", note)
+        self.assertIn("DuckDuckGo", note)
+        self.assertTrue(any("SearXNG: new_unique_links=0" in msg for msg in logged_messages))
+        self.assertTrue(any("DuckDuckGo" in msg and "disabled for this cover" in msg for msg in logged_messages))
+        self.assertTrue(any("candidate pool before ranking: 0" in msg for msg in logged_messages))
+
+    def test_search_reports_partial_result_count_when_fewer_than_five_links_exist(self) -> None:
+        class BookResponse:
+            ok = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "results": [{
+                        "title": "The Hobbit",
+                        "url": "https://searx.example/one-result",
+                        "content": "A novel by J. R. R. Tolkien",
+                    }],
+                }
+
+        requests_module = ModuleType("requests")
+        requests_module.get = lambda *_args, **_kwargs: BookResponse()
+        ddgs_module = ModuleType("ddgs")
+
+        class EmptyDDGS:
+            def __init__(self, **_kwargs):
+                pass
+
+            def text(self, *_args, **_kwargs):
+                return []
+
+        ddgs_module.DDGS = EmptyDDGS
+        with patch.dict(
+            sys.modules,
+            {
+                "requests": requests_module,
+                "ddgs": ddgs_module,
+            },
+        ), patch("manguon._searxng_base_url", return_value="http://searx.test"), patch(
+            "manguon._load_search_cache", return_value=None
+        ), patch("manguon._save_search_cache"):
+            link, search_info, results, _ = _search_best_link(
+                ["The Hobbit"],
+                "The Hobbit",
+                title="The Hobbit",
+            )
+
+        self.assertEqual(link, "https://searx.example/one-result")
+        self.assertEqual(len(results), 1)
+        self.assertIn("Chỉ tìm được 1/5 URL hợp lệ", search_info)
+
+    def test_search_ranking_uses_entire_pool_and_report_includes_scores(self) -> None:
+        candidates = [
+            {
+                "title": title,
+                "canonical_title": title,
+                "href": f"https://example.com/book-{index}",
+                "source": "SearXNG",
+                "query": "The Hobbit",
+            }
+            for index, title in enumerate([
+                "The Hobbit",
+                "The Hobbit: There and Back Again",
+                "The Hobbit book",
+                "The Hobbit story",
+                "A Hobbit",
+                "The Hobbit novel",
+                "Hobbit",
+            ])
+        ]
+        candidates.append({
+            "title": "The Hobbit",
+            "canonical_title": "The Hobbit",
+            "href": "javascript:alert(1)",
+            "source": "SearXNG",
+            "query": "The Hobbit",
+        })
+        top = _rank_grouped_search_results(
+            candidates,
+            ["The Hobbit"],
+            "The Hobbit",
+            "",
+            "The Hobbit",
+        )
+        self.assertEqual(len(top), 5)
+        self.assertNotIn("javascript:alert(1)", [item["href"] for item in top])
+        scores = [float(item["final_score"]) for item in top]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertEqual([item["group_rank"] for item in top], ["1", "2", "3", "4", "5"])
+
+        result = CoverResult(
+            cover_number=1,
+            page_number=None,
+            row=None,
+            column=None,
+            ocr_text="The Hobbit",
+            keywords=["The Hobbit"],
+            link=top[0]["href"],
+            search_results=top,
+            title="The Hobbit",
+        )
+        report = manguon.format_results([result])
+        self.assertIn("Link đầu tiên tìm được: " + top[0]["href"], report)
+        self.assertIn("[điểm " + top[0]["final_score"] + "]", report)
+        self.assertEqual(report.count("Query: The Hobbit"), 5)
+
+        one_candidate = _rank_grouped_search_results(
+            candidates[:1],
+            ["The Hobbit"],
+            "The Hobbit",
+            "",
+            "The Hobbit",
+        )
+        self.assertEqual(len(one_candidate), 1)
+
+    def test_pdf_and_image_keep_top_five_and_first_link_consistent(self) -> None:
+        lines = [
+            OCRLine(
+                "THE HOBBIT",
+                0.96,
+                ((100, 100), (500, 100), (500, 170), (100, 170)),
+            ),
+            OCRLine(
+                "J. R. R. TOLKIEN",
+                0.91,
+                ((150, 200), (450, 200), (450, 230), (150, 230)),
+            ),
+        ]
+        top_five = [
+            {
+                "title": f"The Hobbit result {index}",
+                "canonical_title": "The Hobbit",
+                "canonical_author": "J. R. R. Tolkien",
+                "href": f"https://books.example/hobbit-{index}",
+                "source": "SearXNG",
+                "query": "The Hobbit",
+                "link_category": "ebook",
+                "final_score": f"0.{9 - index}",
+            }
+            for index in range(1, 6)
+        ]
+
+        class FakeWorker:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def recognize(self, image):
+                assert image.size > 0
+                return lines
+
+            def close(self):
+                pass
+
+        pdf_document = manguon.pymupdf.open()
+        pdf_document.new_page(width=300, height=400)
+        pdf_document.new_page(width=300, height=400)
+        pdf_bytes = pdf_document.tobytes()
+        pdf_document.close()
+        image_buffer = manguon.io.BytesIO()
+        manguon.Image.new("RGB", (300, 400), "white").save(image_buffer, format="PNG")
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ, {"TIMSACH_ENABLE_KEYBERT": "0"}
+        ), patch("manguon._OCRProcessClient", return_value=FakeWorker()), patch(
+            "manguon._search_best_link",
+            return_value=(top_five[0]["href"], "test source", top_five, False),
+        ):
+            pdf_results = process_pdf(
+                pdf_bytes,
+                output_path=Path(temp_dir) / "pdf-results.txt",
+            )
+            image_results = manguon.process_image(
+                image_buffer.getvalue(),
+                output_path=Path(temp_dir) / "image-results.txt",
+            )
+
+        self.assertEqual(len(pdf_results), 2)
+        self.assertEqual(len(image_results), 1)
+        for result in [*pdf_results, *image_results]:
+            self.assertEqual(len(result.search_results), 5)
+            self.assertEqual(result.link, result.search_results[0]["href"])
+            self.assertEqual(result.title, "The Hobbit")
+            self.assertEqual(result.author, "J. R. R. TOLKIEN")
 
     def test_pdf_fields_keep_ocr_text_without_loading_diacritic_models(self) -> None:
         lines = [

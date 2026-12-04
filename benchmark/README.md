@@ -34,4 +34,4 @@ So sánh với lần chạy trước (cùng ảnh và đáp án):
 .\.venv\Scripts\python.exe benchmark\run_benchmark.py --output benchmark\after.csv --baseline benchmark\before.csv
 ```
 
-Kết quả mạng có thể thay đổi theo DuckDuckGo/Bing. Cache giúp lặp lại kết quả đã lưu; xóa cache ứng dụng trước lần chạy cần truy vấn mạng mới.
+Kết quả mạng có thể thay đổi theo SearXNG/DuckDuckGo. Cache giúp lặp lại kết quả đã lưu; xóa cache ứng dụng trước lần chạy cần truy vấn mạng mới.
