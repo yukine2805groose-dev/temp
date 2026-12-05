@@ -6,6 +6,7 @@ import ctypes
 import html
 import json
 import logging
+import math
 import multiprocessing
 import shutil
 import sys
@@ -38,6 +39,7 @@ from PySide6.QtGui import (
     QImageReader,
     QPainter,
     QPainterPath,
+    QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
@@ -52,7 +54,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QProgressBar,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -146,6 +147,52 @@ class ProcessingWorker(QObject):
             self.failed.emit(str(exc))
         finally:
             self.finished.emit()
+
+
+class BookAnimationWidget(QWidget):
+    """Small, lightweight opening book with a looping page-turn animation."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("bookAnimation")
+        self.setFixedSize(58, 42)
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(35)
+        self._timer.timeout.connect(self._advance)
+        self.hide()
+
+    def set_running(self, running: bool) -> None:
+        if running:
+            self._phase = 0.0
+            self.show()
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.hide()
+
+    def _advance(self) -> None:
+        self._phase = (self._phase + 0.035) % (2 * 3.14159)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = QColor("#6b9db5")
+        paper = QColor("#f7fbfd")
+        painter.setPen(QPen(ink, 1.5))
+        painter.setBrush(paper)
+        painter.drawRoundedRect(5, 9, 23, 27, 3, 3)
+        painter.drawRoundedRect(30, 9, 23, 27, 3, 3)
+        painter.drawLine(29, 10, 29, 35)
+        width = 2 + int(abs(math.cos(self._phase)) * 19)
+        painter.save()
+        painter.translate(29, 10)
+        painter.setBrush(QColor("#dceef6"))
+        painter.drawPolygon([QPoint(0, 0), QPoint(width, 2), QPoint(width, 24), QPoint(0, 25)])
+        painter.restore()
+        painter.end()
 
 
 class ResultCard(QFrame):
@@ -1404,14 +1451,18 @@ class MainWindow(QMainWindow):
         self.scroll.setWidget(self.messages)
         column.addWidget(self.scroll, 1)
 
-        self.progress = QProgressBar()
-        self.progress.setObjectName("progress")
-        self.progress.setTextVisible(False)
-        self.progress.hide()
-        column.addWidget(self.progress)
+        status_row = QHBoxLayout()
+        self.book_animation = BookAnimationWidget()
+        status_row.addWidget(self.book_animation)
         self.status = QLabel("Sẵn sàng nhận ảnh bìa hoặc PDF")
         self.status.setObjectName("status")
-        column.addWidget(self.status)
+        status_row.addWidget(self.status, 1)
+        column.addLayout(status_row)
+        self._status_text = "Sẵn sàng nhận ảnh bìa hoặc PDF"
+        self._status_dots = 0
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(420)
+        self._status_timer.timeout.connect(self._animate_status_dots)
 
         composer = QFrame()
         composer.setObjectName("composer")
@@ -1551,9 +1602,7 @@ class MainWindow(QMainWindow):
             " border: 0; border-radius: 10px; padding: 10px 17px; font-weight: 700; }"
             "QPushButton#sendButton:hover { background: #659fbd; }"
             "QPushButton#sendButton:disabled { background: #c5dce8; color: #f8ffff; }"
-            "QProgressBar#progress { height: 7px; border: 0; border-radius: 3px;"
-            " background: #e3edf2; }"
-            "QProgressBar#progress::chunk { background: #83b9d2; border-radius: 3px; }"
+            "QLabel#bookAnimation { background: transparent; }"
             "QFrame#resultCard { background: white; border: 1px solid #dce8ee;"
             " border-radius: 14px; }"
             "QLabel#resultHeading { color: #31566a; font-size: 15px; font-weight: 700; }"
@@ -1840,10 +1889,24 @@ class MainWindow(QMainWindow):
             self.preview_panel.load_file(path)
 
     def _show_welcome(self) -> None:
-        self._bubble(
-            "Bắt đầu thật đơn giản: chọn ảnh bìa hoặc PDF, rồi nhấn “Phân tích”. "
-            "Mình sẽ nhận dạng chữ và tìm thông tin cuốn sách cho bạn."
-        )
+        welcome = QLabel("Hôm nay thật tuyệt để đọc sách")
+        welcome.setObjectName("assistantBubble")
+        welcome.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        welcome.setWordWrap(True)
+        welcome.setMinimumHeight(64)
+        welcome.setMaximumWidth(700)
+        welcome.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
+        self._insert_before_stretch(welcome)
+        self.message_layout.setAlignment(welcome, Qt.AlignmentFlag.AlignHCenter)
+        effect = QGraphicsOpacityEffect(welcome)
+        welcome.setGraphicsEffect(effect)
+        animation = QPropertyAnimation(effect, b"opacity", welcome)
+        animation.setDuration(650)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.start()
+        self._welcome_animation = animation
 
     def _choose_file(self) -> None:
         file_name, _ = QFileDialog.getOpenFileName(
@@ -1889,13 +1952,14 @@ class MainWindow(QMainWindow):
         self._processing_path = source
         self._reset_composer()
         self._processing_message = self._bubble(
-            "Mình đang đọc nội dung và tìm các trang sách phù hợp. "
-            "Quá trình có thể mất vài phút."
+            "Đang phân tích tài liệu"
         )
         self._set_busy(True)
-        self.progress.setRange(0, 0)
-        self.progress.show()
-        self.status.setText("Đang khởi tạo OCR và mô hình từ khóa…")
+        self._status_text = "Đang phân tích tài liệu"
+        self._status_dots = 0
+        self.status.setText(self._status_text)
+        self._status_timer.start()
+        self.book_animation.set_running(True)
 
         self.thread = QThread(self)
         self.worker = ProcessingWorker(source, self.output_path)
@@ -1912,11 +1976,17 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, str)
     def _on_progress(self, current: int, total: int, message: str) -> None:
-        self.progress.setRange(0, max(total, 1))
-        self.progress.setValue(current)
-        self.status.setText(message)
+        del message  # The callback identifies the combined OCR and search stage.
+        self._status_text = f"Đang nhận dạng và tìm kiếm thông tin sách · {current}/{max(total, 1)}"
+        self.status.setText(self._status_text)
         if self._processing_message is not None:
-            self._processing_message.setText(f"Đang xử lý · {message}")
+            self._processing_message.setText(self._status_text)
+
+    @Slot()
+    def _animate_status_dots(self) -> None:
+        self._status_dots = (self._status_dots + 1) % 4
+        suffix = "." * self._status_dots
+        self.status.setText(f"{self._status_text}{suffix}")
 
     @Slot(object, str)
     def _on_success(self, results: list[CoverResult], report: str) -> None:
@@ -1932,17 +2002,20 @@ class MainWindow(QMainWindow):
         )
         for item in results:
             self._insert_before_stretch(ResultCard(item))
-        self.status.setText(f"Hoàn tất · {len(results)} bìa · Kết quả lưu tại {self.output_path}")
+        self._status_text = f"Hoàn tất · {len(results)} bìa · Kết quả lưu tại {self.output_path}"
+        self.status.setText(self._status_text)
 
     @Slot(str)
     def _on_failure(self, message: str) -> None:
-        self.status.setText("Không xử lý được tệp")
+        self._status_text = "Không xử lý được tệp"
+        self.status.setText(self._status_text)
         self._processing_message = None
         self._bubble(f"Mình chưa xử lý được tệp này: {message}")
 
     @Slot()
     def _on_thread_finished(self) -> None:
-        self.progress.hide()
+        self._status_timer.stop()
+        self.book_animation.set_running(False)
         self._set_busy(False)
         self.worker = None
         self.thread = None

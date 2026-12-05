@@ -9,6 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
 
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onedir ^
     --name TimSach ^
+    --add-data "assets;assets" ^
     --collect-all PySide6 ^
     --collect-all paddleocr ^
     --collect-all paddle ^
